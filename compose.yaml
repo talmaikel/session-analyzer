@@ -1,0 +1,107 @@
+# Start everything with: docker compose up --build -d
+name: session-analyzer
+
+# Settings every Python service needs. Provider keys are added per service below,
+# so each worker only receives the secret it uses.
+x-common-env: &common-env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+  S3_ENDPOINT_URL: http://seaweedfs:8333
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+  S3_BUCKET: ${S3_BUCKET:-sessions}
+  S3_REGION: ${S3_REGION:-us-east-1}
+
+x-depends-on-infra: &depends-on-infra
+  rabbitmq:
+    condition: service_healthy
+  seaweedfs:
+    condition: service_healthy
+
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "15672:15672"   # management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    # All-in-one master + volume + filer with the S3 gateway on port 8333.
+    command: ["server", "-ip=seaweedfs", "-ip.bind=0.0.0.0", "-s3", "-s3.port=8333"]
+    environment:
+      # With no -s3.config file, the S3 gateway uses these as its admin credentials.
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - seaweedfs_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    environment:
+      <<: *common-env
+      SQLITE_PATH: /data/api.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - api_data:/data
+    depends_on: *depends-on-infra
+    restart: unless-stopped
+
+  media_worker:
+    build:
+      context: .
+      dockerfile: services/media_worker/Dockerfile
+    environment:
+      <<: *common-env
+    depends_on: *depends-on-infra
+    restart: unless-stopped
+
+  transcription_worker:
+    build:
+      context: .
+      dockerfile: services/transcription_worker/Dockerfile
+    environment:
+      <<: *common-env
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+    depends_on: *depends-on-infra
+    restart: unless-stopped
+
+  analysis_worker:
+    build:
+      context: .
+      dockerfile: services/analysis_worker/Dockerfile
+    environment:
+      <<: *common-env
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+    depends_on: *depends-on-infra
+    restart: unless-stopped
+
+volumes:
+  rabbitmq_data:
+  seaweedfs_data:
+  api_data:
