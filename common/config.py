@@ -24,9 +24,16 @@ class Settings:
     s3_secret_key: str = field(default_factory=lambda: _env("S3_SECRET_KEY"))
     s3_bucket: str = field(default_factory=lambda: _env("S3_BUCKET", "sessions"))
     s3_region: str = field(default_factory=lambda: _env("S3_REGION", "us-east-1"))
+    # Address the user's browser uses for time-limited clip links (signed for this host).
+    s3_public_endpoint_url: str = field(
+        default_factory=lambda: _env("S3_PUBLIC_ENDPOINT_URL", "http://localhost:8333")
+    )
+    clip_url_ttl_seconds: int = field(default_factory=lambda: int(_env("CLIP_URL_TTL_SECONDS", "900")))
 
     # API database
     sqlite_path: str = field(default_factory=lambda: _env("SQLITE_PATH", "/data/api.db"))
+    # Test users of the api: "user_id:api_key,user_id:api_key"
+    api_keys: str = field(default_factory=lambda: _env("API_KEYS"))
 
     # External providers (only the worker that needs a key receives it)
     deepgram_api_key: str = field(default_factory=lambda: _env("DEEPGRAM_API_KEY"))

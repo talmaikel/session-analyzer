@@ -1,8 +1,16 @@
-"""SQLite storage for job state."""
+"""SQLite storage for jobs, session metadata and transcript turns."""
 
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+# Stages a job goes through. "roles" means: waiting for the owner to confirm
+# which speaker is the client and which is the therapist.
+STAGE_MEDIA = "media"
+STAGE_TRANSCRIPTION = "transcription"
+STAGE_ROLES = "roles"
+STAGE_ANALYSIS = "analysis"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -16,6 +24,35 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+
+-- One row per job: what the user submitted and where its files are in S3.
+CREATE TABLE IF NOT EXISTS sessions (
+    job_id            TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+    youtube_url       TEXT NOT NULL,
+    excerpt_start     REAL NOT NULL,
+    excerpt_duration  REAL NOT NULL,
+    input_type        TEXT NOT NULL CHECK (input_type IN ('media', 'transcript')),
+    media_kind        TEXT CHECK (media_kind IN ('full_video', 'clip')),
+    media_key         TEXT,
+    clip_key          TEXT,
+    transcript_key    TEXT,
+    result_key        TEXT,
+    client_speaker    TEXT,
+    therapist_speaker TEXT
+);
+
+-- Transcript turns; times are seconds from the start of the excerpt.
+CREATE TABLE IF NOT EXISTS turns (
+    job_id   TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    idx      INTEGER NOT NULL,
+    speaker  TEXT NOT NULL,
+    start    REAL NOT NULL,
+    end      REAL NOT NULL,
+    text     TEXT NOT NULL,
+    PRIMARY KEY (job_id, idx)
+);
+
+CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, created_at);
 """
 
 
@@ -24,35 +61,24 @@ def utc_now() -> str:
 
 
 def connect(path: str) -> sqlite3.Connection:
-    """Open a new connection. Each thread uses its own connection."""
-    conn = sqlite3.connect(path, timeout=10)
+    """Open a new connection. Each thread (and each request) uses its own connection."""
+    # check_same_thread=False: FastAPI may open the connection in one thread and use it in
+    # another; each connection is still used by one request at a time, never concurrently.
+    conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")  # lets readers and the event writer work together
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db(path: str) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with connect(path) as conn:
-        conn.executescript(SCHEMA)
-    # `with` commits but does not close
-    conn.close()
-
-
-def apply_event(conn: sqlite3.Connection, event: dict) -> bool:
-    """Apply a job_events message to the jobs table. Returns False if the job is unknown."""
-    with conn:
-        cur = conn.execute(
-            """
-            UPDATE jobs
-               SET stage = COALESCE(?, stage),
-                   status = ?,
-                   error_reason = ?,
-                   updated_at = ?
-             WHERE job_id = ?
-            """,
-            (event.get("stage"), event["status"], event.get("error_reason"), utc_now(), event["job_id"]),
-        )
-    return cur.rowcount > 0
+    conn = connect(path)
+    try:
+        with conn:
+            conn.executescript(SCHEMA)
+    finally:
+        conn.close()
 
 
 def check(path: str) -> None:
@@ -61,3 +87,135 @@ def check(path: str) -> None:
         conn.execute("SELECT 1 FROM jobs LIMIT 1")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- writes
+
+
+def create_session(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    owner: str,
+    title: str,
+    stage: str,
+    session: dict[str, Any],
+    turns: list[dict[str, Any]] | None = None,
+) -> None:
+    """Insert the job, its session metadata and (for transcript input) its turns, atomically."""
+    now = utc_now()
+    with conn:
+        conn.execute(
+            "INSERT INTO jobs (job_id, owner, title, stage, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'waiting', ?, ?)",
+            (job_id, owner, title, stage, now, now),
+        )
+        conn.execute(
+            "INSERT INTO sessions (job_id, youtube_url, excerpt_start, excerpt_duration, input_type,"
+            " media_kind, media_key, transcript_key, client_speaker, therapist_speaker)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id,
+                session["youtube_url"],
+                session["excerpt_start"],
+                session["excerpt_duration"],
+                session["input_type"],
+                session.get("media_kind"),
+                session.get("media_key"),
+                session.get("transcript_key"),
+                session.get("client_speaker"),
+                session.get("therapist_speaker"),
+            ),
+        )
+        if turns:
+            _insert_turns(conn, job_id, turns)
+
+
+def _insert_turns(conn: sqlite3.Connection, job_id: str, turns: list[dict[str, Any]]) -> None:
+    conn.execute("DELETE FROM turns WHERE job_id = ?", (job_id,))
+    conn.executemany(
+        "INSERT INTO turns (job_id, idx, speaker, start, end, text) VALUES (?, ?, ?, ?, ?, ?)",
+        [(job_id, i, t["speaker"], t["start"], t["end"], t["text"]) for i, t in enumerate(turns)],
+    )
+
+
+def set_job_state(
+    conn: sqlite3.Connection, job_id: str, stage: str, status: str, error_reason: str | None = None
+) -> None:
+    with conn:
+        conn.execute(
+            "UPDATE jobs SET stage = ?, status = ?, error_reason = ?, updated_at = ? WHERE job_id = ?",
+            (stage, status, error_reason, utc_now(), job_id),
+        )
+
+
+def set_roles(conn: sqlite3.Connection, job_id: str, client: str, therapist: str) -> None:
+    with conn:
+        conn.execute(
+            "UPDATE sessions SET client_speaker = ?, therapist_speaker = ? WHERE job_id = ?",
+            (client, therapist, job_id),
+        )
+
+
+def apply_event(
+    conn: sqlite3.Connection, event: dict, turns: list[dict[str, Any]] | None = None
+) -> bool:
+    """Apply a job_events message. Returns False if the job is unknown.
+
+    Optional event fields record where a worker stored its output in S3:
+    clip_key (media worker), transcript_key (transcription worker; its turns are
+    passed in `turns`), result_key (analysis worker).
+    """
+    job_id = event["job_id"]
+    with conn:
+        cur = conn.execute(
+            "UPDATE jobs SET stage = COALESCE(?, stage), status = ?, error_reason = ?, updated_at = ?"
+            " WHERE job_id = ?",
+            (event.get("stage"), event["status"], event.get("error_reason"), utc_now(), job_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        for column in ("clip_key", "transcript_key", "result_key"):
+            if event.get(column):
+                conn.execute(f"UPDATE sessions SET {column} = ? WHERE job_id = ?", (event[column], job_id))
+        if turns is not None:
+            _insert_turns(conn, job_id, turns)
+            # A finished transcript needs the owner to confirm speaker roles before analysis.
+            conn.execute(
+                "UPDATE jobs SET stage = ?, status = 'waiting', error_reason = NULL WHERE job_id = ?",
+                (STAGE_ROLES, job_id),
+            )
+    return True
+
+
+# ---------------------------------------------------------------- reads
+
+
+SESSION_COLUMNS = """
+    j.job_id, j.owner, j.title, j.stage, j.status, j.error_reason, j.created_at, j.updated_at,
+    s.youtube_url, s.excerpt_start, s.excerpt_duration, s.input_type, s.media_kind,
+    s.media_key, s.clip_key, s.transcript_key, s.result_key, s.client_speaker, s.therapist_speaker
+"""
+
+
+def get_session(conn: sqlite3.Connection, job_id: str, owner: str) -> sqlite3.Row | None:
+    """Return the session only if it belongs to `owner`, so callers cannot skip the check."""
+    return conn.execute(
+        f"SELECT {SESSION_COLUMNS} FROM jobs j JOIN sessions s USING (job_id)"
+        " WHERE j.job_id = ? AND j.owner = ?",
+        (job_id, owner),
+    ).fetchone()
+
+
+def list_sessions(conn: sqlite3.Connection, owner: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        f"SELECT {SESSION_COLUMNS} FROM jobs j JOIN sessions s USING (job_id)"
+        " WHERE j.owner = ? ORDER BY j.created_at DESC",
+        (owner,),
+    ).fetchall()
+
+
+def get_turns(conn: sqlite3.Connection, job_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT speaker, start, end, text FROM turns WHERE job_id = ? ORDER BY idx", (job_id,)
+    ).fetchall()

@@ -5,8 +5,11 @@ import threading
 from typing import Any
 
 from pika.adapters.blocking_connection import BlockingChannel
+from pydantic import ValidationError
 
 from api import db
+from api.adapters import Storage
+from api.schemas import Turn
 from common.config import Settings
 from common.rabbitmq import JOB_EVENTS, STATUSES, connect, consume, declare_queues
 from common.retry import retry_with_backoff
@@ -14,15 +17,33 @@ from common.retry import retry_with_backoff
 log = logging.getLogger(__name__)
 
 
-def _run(settings: Settings) -> None:
+def load_transcript(storage: Storage, key: str) -> list[dict[str, Any]]:
+    """Read a worker's transcript from S3 and validate its turns."""
+    data = storage.get_json(key)
+    try:
+        return [Turn.model_validate(t).model_dump() for t in data["turns"]]
+    except (KeyError, TypeError, ValidationError):
+        raise ValueError("transcript in S3 is not in the expected format") from None
+
+
+def handle_event(conn, storage: Storage, event: dict[str, Any]) -> None:
+    if event.get("status") not in STATUSES:
+        raise ValueError(f"invalid status in event for job {event['job_id']}")
+    turns = None
+    # The transcription worker reports where it stored the transcript; load it so the
+    # owner can read it right away and confirm speaker roles.
+    if event.get("transcript_key") and event["status"] == "finished":
+        turns = load_transcript(storage, event["transcript_key"])
+    if not db.apply_event(conn, event, turns):
+        log.warning("event for unknown job %s ignored", event["job_id"])
+
+
+def _run(settings: Settings, storage: Storage) -> None:
     # pika connections are not thread-safe, so this thread owns its own connection.
     conn = db.connect(settings.sqlite_path)
 
     def handle(_channel: BlockingChannel, event: dict[str, Any]) -> None:
-        if event.get("status") not in STATUSES:
-            raise ValueError(f"invalid status in event for job {event['job_id']}")
-        if not db.apply_event(conn, event):
-            log.warning("event for unknown job %s ignored", event["job_id"])
+        handle_event(conn, storage, event)
 
     def _connect_and_consume() -> None:
         connection = connect(settings)
@@ -35,7 +56,7 @@ def _run(settings: Settings) -> None:
         retry_with_backoff(_connect_and_consume, "job_events consumer", max_attempts=1_000_000)
 
 
-def start_event_consumer(settings: Settings) -> threading.Thread:
-    thread = threading.Thread(target=_run, args=(settings,), name="job-events", daemon=True)
+def start_event_consumer(settings: Settings, storage: Storage) -> threading.Thread:
+    thread = threading.Thread(target=_run, args=(settings, storage), name="job-events", daemon=True)
     thread.start()
     return thread

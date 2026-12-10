@@ -2,3 +2,4 @@ pika==1.5.1
 boto3==1.44.22
 fastapi==0.166.0
 uvicorn==0.56.0
+python-multipart==0.0.34

@@ -1,0 +1,352 @@
+"""HTTP endpoints for sessions. Every endpoint is scoped to the calling user."""
+
+import json
+import logging
+import re
+import sqlite3
+import uuid
+from pathlib import PurePath
+from typing import Any, Iterator
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+
+from api import db
+from api.auth import current_user
+from api.schemas import (
+    BatchResponse,
+    ClipLinkOut,
+    ItemResult,
+    MediaInput,
+    Roles,
+    SessionItem,
+    SessionOut,
+    TranscriptOut,
+)
+from common.rabbitmq import ANALYSIS_JOBS, MEDIA_JOBS
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/sessions", tags=["sessions"])
+
+MAX_ITEMS = 50
+MAX_FILES = 20
+MEDIA_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".mp4", ".mov", ".mkv", ".webm", ".avi"}
+
+
+# ---------------------------------------------------------------- dependencies
+
+
+def get_db(request: Request) -> Iterator[sqlite3.Connection]:
+    conn = db.connect(request.app.state.settings.sqlite_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def owned_session(job_id: str, user: str, conn: sqlite3.Connection) -> sqlite3.Row:
+    """The session, if it exists and belongs to the caller. Otherwise 404, so other
+    users cannot even learn that the id exists."""
+    row = db.get_session(conn, job_id, user)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "session not found")
+    return row
+
+
+def session_out(row: sqlite3.Row, has_turns: bool) -> SessionOut:
+    roles = None
+    if row["client_speaker"] and row["therapist_speaker"]:
+        roles = Roles(client=row["client_speaker"], therapist=row["therapist_speaker"])
+    return SessionOut(
+        job_id=row["job_id"],
+        title=row["title"],
+        stage=row["stage"],
+        status=row["status"],
+        error_reason=row["error_reason"],
+        youtube_url=row["youtube_url"],
+        excerpt_start=row["excerpt_start"],
+        excerpt_duration=row["excerpt_duration"],
+        input_type=row["input_type"],
+        media_kind=row["media_kind"],
+        roles=roles,
+        transcript_ready=has_turns,
+        result_ready=bool(row["result_key"]) and row["status"] == "finished",
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def has_turns(conn: sqlite3.Connection, job_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM turns WHERE job_id = ? LIMIT 1", (job_id,)).fetchone() is not None
+
+
+# ---------------------------------------------------------------- submit a batch
+
+
+async def read_batch(request: Request) -> tuple[list[Any], dict[str, UploadFile]]:
+    """Accept multipart/form-data (field `metadata` = JSON, plus file parts) or plain JSON."""
+    content_type = request.headers.get("content-type", "")
+    files: dict[str, UploadFile] = {}
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form(max_files=MAX_FILES, max_fields=MAX_FILES + 5)
+        raw = form.get("metadata")
+        if not isinstance(raw, str):
+            raise HTTPException(422, "multipart requests need a text field named 'metadata' with the JSON batch")
+        files = {name: value for name, value in form.multi_items() if isinstance(value, UploadFile)}
+        try:
+            metadata = json.loads(raw)
+        except json.JSONDecodeError:
+            raise HTTPException(422, "'metadata' is not valid JSON") from None
+    elif content_type.startswith("application/json"):
+        try:
+            metadata = await request.json()
+        except json.JSONDecodeError:
+            raise HTTPException(422, "body is not valid JSON") from None
+    else:
+        raise HTTPException(415, "send multipart/form-data (metadata + files) or application/json")
+
+    items = metadata.get("sessions") if isinstance(metadata, dict) else None
+    if not isinstance(items, list) or not items:
+        raise HTTPException(422, 'metadata must look like {"sessions": [ ... ]} with at least one item')
+    if len(items) > MAX_ITEMS:
+        raise HTTPException(422, f"at most {MAX_ITEMS} sessions per request")
+    return items, files
+
+
+def validation_details(exc: ValidationError) -> list[str]:
+    # Only the location and message: never echo the submitted values (they may be transcript text).
+    return [f"{'.'.join(str(p) for p in err['loc']) or 'item'}: {err['msg']}" for err in exc.errors()]
+
+
+def is_media_file(upload: UploadFile) -> bool:
+    content_type = (upload.content_type or "").lower()
+    extension = PurePath(upload.filename or "").suffix.lower()
+    return content_type.startswith(("audio/", "video/")) or extension in MEDIA_EXTENSIONS
+
+
+def safe_filename(name: str | None) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", PurePath(name or "upload").name)[:100]
+    return cleaned.strip("._") or "upload"
+
+
+class BatchProcessor:
+    """Turns validated items into jobs. Runs in a worker thread (S3 and pika are blocking)."""
+
+    def __init__(self, request: Request, user: str, conn: sqlite3.Connection, files: dict[str, UploadFile]):
+        self.storage = request.app.state.storage
+        self.publisher = request.app.state.publisher
+        self.user = user
+        self.conn = conn
+        self.files = files
+        self.uploaded: dict[str, str] = {}  # file field -> S3 key (two excerpts may share one file)
+
+    def process(self, index: int, raw: Any) -> ItemResult:
+        title = raw.get("title") if isinstance(raw, dict) and isinstance(raw.get("title"), str) else None
+        try:
+            item = SessionItem.model_validate(raw)
+        except ValidationError as exc:
+            return ItemResult(index=index, title=title, accepted=False, error="invalid",
+                              message="this item is not valid", details=validation_details(exc))
+        if isinstance(item.input, MediaInput):
+            return self.media_item(index, item)
+        return self.transcript_item(index, item)
+
+    def media_item(self, index: int, item: SessionItem) -> ItemResult:
+        field = item.input.file_field
+        upload = self.files.get(field)
+        if upload is None:
+            what = "full video" if item.input.media_kind == "full_video" else "pre-cut clip"
+            return ItemResult(
+                index=index, title=item.title, accepted=False, error="needs_attachment",
+                message=f"attach the {what} (audio or video file) for '{item.title}' "
+                        f"as a multipart file part named '{field}'",
+            )
+        if not is_media_file(upload):
+            return ItemResult(index=index, title=item.title, accepted=False, error="invalid",
+                              message=f"file part '{field}' is not an audio or video file")
+        if upload.size == 0:
+            return ItemResult(index=index, title=item.title, accepted=False, error="invalid",
+                              message=f"file part '{field}' is empty")
+
+        job_id = str(uuid.uuid4())
+        try:
+            media_key = self.uploaded.get(field)
+            if media_key is None:
+                media_key = f"uploads/{uuid.uuid4()}/{safe_filename(upload.filename)}"
+                upload.file.seek(0)
+                self.storage.upload_file(media_key, upload.file, upload.content_type)
+                self.uploaded[field] = media_key
+        except Exception:
+            log.exception("upload to S3 failed")
+            return self.unavailable(index, item.title, None)
+
+        db.create_session(
+            self.conn, job_id=job_id, owner=self.user, title=item.title, stage=db.STAGE_MEDIA,
+            session={**self.common(item), "input_type": "media",
+                     "media_kind": item.input.media_kind, "media_key": media_key},
+        )
+        message = {
+            "job_id": job_id,
+            "media_key": media_key,
+            "media_kind": item.input.media_kind,
+            "excerpt_start": item.excerpt_start,
+            "excerpt_duration": item.excerpt_duration,
+        }
+        return self.queue(index, item.title, job_id, db.STAGE_MEDIA, MEDIA_JOBS, message)
+
+    def transcript_item(self, index: int, item: SessionItem) -> ItemResult:
+        job_id = str(uuid.uuid4())
+        turns = [t.model_dump() for t in item.input.turns]
+        roles = item.input.roles
+        transcript_key = f"transcripts/{job_id}.json"
+        try:
+            self.storage.put_json(transcript_key, {"job_id": job_id, "turns": turns})
+        except Exception:
+            log.exception("upload to S3 failed")
+            return self.unavailable(index, item.title, None)
+
+        stage = db.STAGE_ANALYSIS if roles else db.STAGE_ROLES
+        db.create_session(
+            self.conn, job_id=job_id, owner=self.user, title=item.title, stage=stage,
+            session={**self.common(item), "input_type": "transcript", "transcript_key": transcript_key,
+                     "client_speaker": roles.client if roles else None,
+                     "therapist_speaker": roles.therapist if roles else None},
+            turns=turns,
+        )
+        if not roles:
+            # Waits for POST /sessions/{job_id}/roles before analysis.
+            log.info("job %s created for %s, waiting for roles", job_id, self.user)
+            return ItemResult(index=index, title=item.title, accepted=True, job_id=job_id,
+                              stage=stage, status="waiting",
+                              message="confirm speaker roles to start the analysis")
+        message = {"job_id": job_id, "transcript_key": transcript_key, "roles": roles.model_dump()}
+        return self.queue(index, item.title, job_id, stage, ANALYSIS_JOBS, message)
+
+    def queue(self, index: int, title: str, job_id: str, stage: str, queue: str, message: dict) -> ItemResult:
+        try:
+            self.publisher.publish(queue, message)
+        except Exception:
+            log.exception("could not queue job %s", job_id)
+            db.set_job_state(self.conn, job_id, stage, "failed", "could not queue the job, please submit it again")
+            return self.unavailable(index, title, job_id)
+        log.info("job %s created for %s, queued on %s", job_id, self.user, queue)
+        return ItemResult(index=index, title=title, accepted=True, job_id=job_id, stage=stage, status="waiting")
+
+    @staticmethod
+    def common(item: SessionItem) -> dict[str, Any]:
+        return {"youtube_url": item.youtube_url, "excerpt_start": item.excerpt_start,
+                "excerpt_duration": item.excerpt_duration}
+
+    @staticmethod
+    def unavailable(index: int, title: str, job_id: str | None) -> ItemResult:
+        return ItemResult(index=index, title=title, accepted=False, job_id=job_id, error="unavailable",
+                          message="storage or queue is unavailable, please submit this item again")
+
+
+@router.post("", status_code=status.HTTP_202_ACCEPTED, response_model=BatchResponse)
+async def submit_sessions(
+    request: Request, user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)
+) -> BatchResponse:
+    """Submit one or more sessions. Each valid item gets a job id right away; items that
+    are invalid or need a file attached are reported without stopping the others."""
+    items, files = await read_batch(request)
+    processor = BatchProcessor(request, user, conn, files)
+
+    def run() -> list[ItemResult]:
+        return [processor.process(i, raw) for i, raw in enumerate(items)]
+
+    results = await run_in_threadpool(run)
+    accepted = sum(r.accepted for r in results)
+    return BatchResponse(accepted=accepted, rejected=len(results) - accepted, items=results)
+
+
+# ---------------------------------------------------------------- read
+
+
+@router.get("", response_model=list[SessionOut])
+def list_sessions(user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """The caller's own sessions, newest first."""
+    return [session_out(row, has_turns(conn, row["job_id"])) for row in db.list_sessions(conn, user)]
+
+
+@router.get("/{job_id}", response_model=SessionOut)
+def get_session(job_id: str, user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Current stage and status of one job; error_reason is set when it failed."""
+    row = owned_session(job_id, user, conn)
+    return session_out(row, has_turns(conn, job_id))
+
+
+@router.get("/{job_id}/transcript", response_model=TranscriptOut)
+def get_transcript(job_id: str, user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """The transcript, as soon as it exists (409 before that)."""
+    row = owned_session(job_id, user, conn)
+    turns = db.get_turns(conn, job_id)
+    if not turns:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"transcript is not ready yet (stage {row['stage']}, status {row['status']})")
+    out = session_out(row, True)
+    return TranscriptOut(job_id=job_id, roles=out.roles, turns=[dict(t) for t in turns])
+
+
+@router.post("/{job_id}/roles", status_code=status.HTTP_202_ACCEPTED, response_model=SessionOut)
+def confirm_roles(
+    job_id: str, roles: Roles, request: Request,
+    user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db),
+):
+    """Say which transcript speaker is the client and which the therapist; this queues the analysis."""
+    row = owned_session(job_id, user, conn)
+    turns = db.get_turns(conn, job_id)
+    if not turns or not row["transcript_key"]:
+        raise HTTPException(status.HTTP_409_CONFLICT, "transcript is not ready yet")
+    if row["stage"] != db.STAGE_ROLES:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"roles can only be confirmed while waiting for them (stage is {row['stage']})")
+    speakers = {t["speaker"] for t in turns}
+    missing = {roles.client, roles.therapist} - speakers
+    if missing:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            f"not speakers in this transcript: {sorted(missing)}; speakers are {sorted(speakers)}")
+
+    # Move to analysis first, so a fast worker's "running" event is not overwritten afterwards.
+    db.set_roles(conn, job_id, roles.client, roles.therapist)
+    db.set_job_state(conn, job_id, db.STAGE_ANALYSIS, "waiting")
+    try:
+        request.app.state.publisher.publish(
+            ANALYSIS_JOBS,
+            {"job_id": job_id, "transcript_key": row["transcript_key"], "roles": roles.model_dump()},
+        )
+    except Exception:
+        log.exception("could not queue analysis for job %s", job_id)
+        db.set_job_state(conn, job_id, db.STAGE_ROLES, "waiting")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "queue is unavailable, please try again") from None
+    log.info("roles confirmed for job %s, analysis queued", job_id)
+    return session_out(db.get_session(conn, job_id, user), True)
+
+
+@router.get("/{job_id}/result")
+def get_result(job_id: str, request: Request,
+               user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """The analysis result once the job has finished (409 before that, with the reason if it failed)."""
+    row = owned_session(job_id, user, conn)
+    if row["status"] == "failed":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"job failed: {row['error_reason'] or 'unknown reason'}")
+    if row["status"] != "finished" or not row["result_key"]:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"result is not ready yet (stage {row['stage']}, status {row['status']})")
+    result = request.app.state.storage.get_json(row["result_key"])
+    return {"job_id": job_id, "result": result}
+
+
+@router.get("/{job_id}/clip-url", response_model=ClipLinkOut)
+def get_clip_url(job_id: str, request: Request, response: Response,
+                 user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """A time-limited download link to the stored clip of this session."""
+    row = owned_session(job_id, user, conn)
+    key = row["clip_key"] or (row["media_key"] if row["media_kind"] == "clip" else None)
+    if not key:
+        raise HTTPException(status.HTTP_409_CONFLICT, "no clip is stored for this session yet")
+    ttl = request.app.state.settings.clip_url_ttl_seconds
+    response.headers["Cache-Control"] = "no-store"  # the link is private
+    return ClipLinkOut(url=request.app.state.storage.presigned_get_url(key, ttl), expires_in_seconds=ttl)
