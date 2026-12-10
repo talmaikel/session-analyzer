@@ -125,10 +125,18 @@ class SessionOut(BaseModel):
     updated_at: str
 
 
+class TurnOut(BaseModel):
+    speaker: str
+    start: float
+    end: float
+    text: str
+    link: str = Field(description="opens the YouTube video at this turn (excerpt_start + start)")
+
+
 class TranscriptOut(BaseModel):
     job_id: str
     roles: Roles | None
-    turns: list[Turn]
+    turns: list[TurnOut]
 
 
 class ClipLinkOut(BaseModel):

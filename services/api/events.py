@@ -4,14 +4,13 @@ import logging
 import threading
 from typing import Any
 
-from pika.adapters.blocking_connection import BlockingChannel
 from pydantic import ValidationError
 
 from api import db
 from api.adapters import Storage
 from api.schemas import Turn
 from common.config import Settings
-from common.rabbitmq import JOB_EVENTS, STATUSES, connect, consume, declare_queues
+from common.rabbitmq import JOB_EVENTS, STATUSES, Outbox, connect, consume, declare_queues
 from common.retry import retry_with_backoff
 
 log = logging.getLogger(__name__)
@@ -42,7 +41,7 @@ def _run(settings: Settings, storage: Storage) -> None:
     # pika connections are not thread-safe, so this thread owns its own connection.
     conn = db.connect(settings.sqlite_path)
 
-    def handle(_channel: BlockingChannel, event: dict[str, Any]) -> None:
+    def handle(_outbox: Outbox, event: dict[str, Any]) -> None:
         handle_event(conn, storage, event)
 
     def _connect_and_consume() -> None:

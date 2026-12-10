@@ -52,6 +52,7 @@ def test_batch_with_missing_attachment_processes_the_other_items(client, fakes):
     assert missing["error"] == "needs_attachment"
     assert missing["index"] == 1
     assert "file2" in missing["message"] and "full video" in missing["message"]
+    assert "00:05:00-00:06:00" in missing["message"]  # tells the user which excerpt will be cut
     assert missing["job_id"] is None
 
     # The other items got job ids immediately.
@@ -115,6 +116,8 @@ def test_transcript_without_roles_waits_for_confirmation(client, fakes):
 
     transcript = client.get(f"/sessions/{job_id}/transcript", headers=USER1)
     assert transcript.status_code == 200 and len(transcript.json()["turns"]) == 2
+    # Excerpt starts at 120 s, second turn at 4.5 s -> the video opens at 124 s.
+    assert transcript.json()["turns"][1]["link"] == "https://www.youtube.com/watch?v=abc123&t=124"
     assert client.get(f"/sessions/{job_id}/result", headers=USER1).status_code == 409
 
     assert client.post(f"/sessions/{job_id}/roles", headers=USER1,

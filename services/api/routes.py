@@ -26,6 +26,7 @@ from api.schemas import (
     TranscriptOut,
 )
 from common.rabbitmq import ANALYSIS_JOBS, MEDIA_JOBS
+from common.youtube import youtube_link
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -126,6 +127,11 @@ def is_media_file(upload: UploadFile) -> bool:
     return content_type.startswith(("audio/", "video/")) or extension in MEDIA_EXTENSIONS
 
 
+def fmt_time(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
 def safe_filename(name: str | None) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", PurePath(name or "upload").name)[:100]
     return cleaned.strip("._") or "upload"
@@ -157,10 +163,14 @@ class BatchProcessor:
         field = item.input.file_field
         upload = self.files.get(field)
         if upload is None:
-            what = "full video" if item.input.media_kind == "full_video" else "pre-cut clip"
+            start, end = fmt_time(item.excerpt_start), fmt_time(item.excerpt_start + item.excerpt_duration)
+            if item.input.media_kind == "full_video":
+                what = f"the full video; the excerpt {start}-{end} will be cut from it"
+            else:
+                what = f"the pre-cut clip, already trimmed to the excerpt {start}-{end}"
             return ItemResult(
                 index=index, title=item.title, accepted=False, error="needs_attachment",
-                message=f"attach the {what} (audio or video file) for '{item.title}' "
+                message=f"attach {what} (audio or video file) for '{item.title}' "
                         f"as a multipart file part named '{field}'",
             )
         if not is_media_file(upload):
@@ -287,7 +297,12 @@ def get_transcript(job_id: str, user: str = Depends(current_user), conn: sqlite3
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"transcript is not ready yet (stage {row['stage']}, status {row['status']})")
     out = session_out(row, True)
-    return TranscriptOut(job_id=job_id, roles=out.roles, turns=[dict(t) for t in turns])
+    return TranscriptOut(
+        job_id=job_id,
+        roles=out.roles,
+        turns=[{**dict(t), "link": youtube_link(row["youtube_url"], row["excerpt_start"], t["start"])}
+               for t in turns],
+    )
 
 
 @router.post("/{job_id}/roles", status_code=status.HTTP_202_ACCEPTED, response_model=SessionOut)

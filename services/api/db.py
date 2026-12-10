@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     media_kind        TEXT CHECK (media_kind IN ('full_video', 'clip')),
     media_key         TEXT,
     clip_key          TEXT,
+    audio_key         TEXT,
     transcript_key    TEXT,
     result_key        TEXT,
     client_speaker    TEXT,
@@ -77,6 +78,11 @@ def init_db(path: str) -> None:
     try:
         with conn:
             conn.executescript(SCHEMA)
+            # Columns added after the first release: add them to existing databases.
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+            for column in ("audio_key",):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
     finally:
         conn.close()
 
@@ -163,7 +169,7 @@ def apply_event(
     """Apply a job_events message. Returns False if the job is unknown.
 
     Optional event fields record where a worker stored its output in S3:
-    clip_key (media worker), transcript_key (transcription worker; its turns are
+    clip_key and audio_key (media worker), transcript_key (transcription worker; its turns are
     passed in `turns`), result_key (analysis worker).
     """
     job_id = event["job_id"]
@@ -175,7 +181,7 @@ def apply_event(
         )
         if cur.rowcount == 0:
             return False
-        for column in ("clip_key", "transcript_key", "result_key"):
+        for column in ("clip_key", "audio_key", "transcript_key", "result_key"):
             if event.get(column):
                 conn.execute(f"UPDATE sessions SET {column} = ? WHERE job_id = ?", (event[column], job_id))
         if turns is not None:
@@ -194,7 +200,7 @@ def apply_event(
 SESSION_COLUMNS = """
     j.job_id, j.owner, j.title, j.stage, j.status, j.error_reason, j.created_at, j.updated_at,
     s.youtube_url, s.excerpt_start, s.excerpt_duration, s.input_type, s.media_kind,
-    s.media_key, s.clip_key, s.transcript_key, s.result_key, s.client_speaker, s.therapist_speaker
+    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.client_speaker, s.therapist_speaker
 """
 
 

@@ -6,6 +6,7 @@ prefetch_count=1 for fair dispatch, and manual acknowledgement after handling.
 
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -66,37 +67,65 @@ def publish(channel: BlockingChannel, queue: str, message: dict[str, Any]) -> No
     )
 
 
+def make_event(
+    job_id: str, stage: str, status: str, error_reason: str | None = None, **outputs: str
+) -> dict[str, Any]:
+    """A job_events message. `outputs` are S3 keys of what the worker stored
+    (clip_key, audio_key, transcript_key, result_key)."""
+    if status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}")
+    return {
+        "job_id": job_id,
+        "stage": stage,
+        "status": status,
+        "error_reason": error_reason,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        **outputs,
+    }
+
+
 def publish_event(
     channel: BlockingChannel,
     job_id: str,
     stage: str,
     status: str,
     error_reason: str | None = None,
+    **outputs: str,
 ) -> None:
     """Report job progress to the api through the job_events queue."""
-    if status not in STATUSES:
-        raise ValueError(f"unknown status {status!r}")
-    publish(
-        channel,
-        JOB_EVENTS,
-        {
-            "job_id": job_id,
-            "stage": stage,
-            "status": status,
-            "error_reason": error_reason,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        },
-    )
+    publish(channel, JOB_EVENTS, make_event(job_id, stage, status, error_reason, **outputs))
 
 
-Handler = Callable[[BlockingChannel, dict[str, Any]], None]
+class Outbox:
+    """What a handler uses to send messages while it works.
+
+    The handler runs in its own thread (so long FFmpeg or API calls do not starve
+    the connection's heartbeats), but a pika channel may only be used from the
+    thread that owns the connection. So publish() hands the work to that thread
+    with add_callback_threadsafe; messages are sent in order, before the ack.
+    """
+
+    def __init__(self, channel: BlockingChannel) -> None:
+        self.channel = channel
+
+    def publish(self, queue: str, message: dict[str, Any]) -> None:
+        if not message.get("job_id"):
+            raise ValueError("every message must carry a job_id field")
+        self.channel.connection.add_callback_threadsafe(lambda: publish(self.channel, queue, message))
+
+    def event(self, job_id: str, stage: str, status: str, error_reason: str | None = None, **outputs: str) -> None:
+        self.publish(JOB_EVENTS, make_event(job_id, stage, status, error_reason, **outputs))
+
+
+Handler = Callable[[Outbox, dict[str, Any]], None]
 
 
 def consume(channel: BlockingChannel, queue: str, handler: Handler) -> None:
     """Consume a queue forever, one message at a time, acking after the handler returns.
 
-    A message that is not valid JSON, has no job_id, or makes the handler raise is
-    rejected without requeue so it cannot block the queue in a retry loop.
+    The handler runs in a separate thread while this thread keeps the connection
+    alive. A message that is not valid JSON, has no job_id, or makes the handler
+    raise is rejected without requeue so it cannot block the queue in a retry loop.
     """
     channel.basic_qos(prefetch_count=1)
 
@@ -105,9 +134,30 @@ def consume(channel: BlockingChannel, queue: str, handler: Handler) -> None:
             message = json.loads(body)
             if not isinstance(message, dict) or not message.get("job_id"):
                 raise ValueError("message has no job_id")
-            handler(ch, message)
         except Exception:
-            log.exception("failed to handle message from %s; rejecting it", queue)
+            log.warning("rejecting a malformed message from %s", queue)
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            return
+
+        errors: list[BaseException] = []
+
+        def work() -> None:
+            try:
+                handler(Outbox(ch), message)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        worker = threading.Thread(target=work, name=f"{queue}-handler", daemon=True)
+        worker.start()
+        while worker.is_alive():
+            # Serves heartbeats and runs the publish callbacks queued by Outbox.
+            ch.connection.process_data_events(time_limit=1)
+        ch.connection.process_data_events(time_limit=0)  # flush the last publishes
+
+        if errors:
+            log.error("failed to handle job %s from %s: %s; rejecting it",
+                      message["job_id"], queue, type(errors[0]).__name__,
+                      exc_info=errors[0])
             ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
             return
         ch.basic_ack(delivery_tag=method.delivery_tag)

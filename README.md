@@ -2,7 +2,8 @@
 
 Backend that helps a psychologist review a therapy session. Four Python services
 (api, media_worker, transcription_worker, analysis_worker) exchange jobs through
-RabbitMQ and store files in SeaweedFS (S3 API). The workers are still stubs.
+RabbitMQ and store files in SeaweedFS (S3 API). The media worker is implemented;
+the transcription and analysis workers are still stubs.
 
 ## Run
 
@@ -18,8 +19,8 @@ curl http://localhost:8000/health
 ## Tests
 
 ```bash
-docker run --rm -v "$PWD":/src -w /src/services python:3.12-slim sh -c \
-  "pip install -q -r api/requirements.txt -r api/requirements-dev.txt && python -m pytest -q api/tests"
+docker run --rm -v "$PWD":/src -w /src -e PYTHONPATH=/src:/src/services python:3.12-slim sh -c \
+  "pip install -q -r services/api/requirements.txt -r services/api/requirements-dev.txt && python -m pytest -q common/tests services/api/tests"
 ```
 
 ## API
@@ -33,7 +34,7 @@ ever sees their own sessions; any other session id answers `404`.
 | POST | `/sessions` | Submit a batch of sessions; returns a job id per valid item (`202`) |
 | GET | `/sessions` | List your sessions with stage and status |
 | GET | `/sessions/{job_id}` | Stage, status (`waiting/running/finished/failed`) and failure reason |
-| GET | `/sessions/{job_id}/transcript` | The transcript once ready (`409` before) |
+| GET | `/sessions/{job_id}/transcript` | The transcript once ready (`409` before); each turn has a `link` to that moment in the YouTube video |
 | POST | `/sessions/{job_id}/roles` | Confirm which speaker is the client and which the therapist; queues the analysis |
 | GET | `/sessions/{job_id}/result` | The analysis result once finished (`409` before, with the reason if failed) |
 | GET | `/sessions/{job_id}/clip-url` | Time-limited link to the stored clip |
@@ -60,8 +61,11 @@ transcripts only can also be sent as plain `application/json`.
 ```
 
 - `excerpt_start` / `excerpt_duration`: seconds in the YouTube video.
-- `media_kind`: `full_video` (the worker cuts the excerpt) or `clip` (already cut).
-- Turn `start` / `end`: seconds from the start of the excerpt.
+- `media_kind`: attach either the **full video** (`full_video`: the media worker cuts
+  `excerpt_start` .. `excerpt_start + excerpt_duration` from it) or a **pre-cut clip**
+  (`clip`: already trimmed to the excerpt, used as supplied).
+- Turn `start` / `end`: seconds from the start of the excerpt. The playback link is
+  `excerpt_start + start`: an excerpt at 02:00 with a turn at 00:15 opens the video at 02:15.
 - A transcript with `roles` goes straight to analysis; without `roles` it waits
   for `POST /sessions/{job_id}/roles`.
 
@@ -104,6 +108,16 @@ services/transcription_worker/  consumes transcription_jobs (Deepgram)
 services/analysis_worker/       consumes analysis_jobs (LLM via OpenRouter)
 compose.yaml                    the whole stack
 ```
+
+### Media worker
+
+For each `media_jobs` message it downloads the upload from S3, checks it with
+ffprobe, cuts the excerpt (full video) or keeps the clip, extracts mono FLAC audio,
+stores the clip under `clips/` and the audio under `audio/`, reports the keys on
+`job_events` (stage moves to `transcription`) and queues `transcription_jobs` with
+the audio key. Problems are reported as a failed media stage with a reason, for
+example `the excerpt starts at 00:01:30 but the uploaded video is only 00:01:00 long`.
+Handlers run in a separate thread so long FFmpeg runs do not break the RabbitMQ heartbeat.
 
 Queues: `media_jobs`, `transcription_jobs`, `analysis_jobs`, `job_events`.
 Messages carry a `job_id` and S3 keys, never file contents. Workers report
