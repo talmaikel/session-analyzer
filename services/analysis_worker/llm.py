@@ -1,5 +1,6 @@
 """Asking the model (through OpenRouter) for findings in one short exchange."""
 
+import hashlib
 import json
 import logging
 import time
@@ -35,6 +36,34 @@ Rules:
 - Describe, do not diagnose. Return {"findings": []} if the client expresses nothing."""
 
 
+QUESTIONS_PROMPT = """You help a therapist prepare the next meeting with a client.
+You get findings from one excerpt of their conversation: a topic, the client's feeling,
+and the client's own words with turn ids.
+
+Suggest up to three follow-up questions the therapist could ask next time. Return only JSON:
+{"questions": [{"question": "...", "reason": "...", "client_turn_ids": ["t3"]}]}
+
+Rules:
+- Each question builds on something this client actually said; cite those client turn ids.
+- Be specific to this conversation, open and non-leading. One short sentence of reason each.
+- Do not diagnose, do not suggest treatment or techniques: clinical decisions are the
+  therapist's. You only suggest questions.
+- If the findings give too little to go on, return {"questions": []}."""
+
+# Changing a prompt changes this version, so cached analyses made with the old prompt
+# are not reused.
+PROMPT_VERSION = hashlib.sha256((SYSTEM_PROMPT + QUESTIONS_PROMPT).encode()).hexdigest()[:12]
+
+
+def findings_text(topics: list[dict[str, Any]]) -> str:
+    lines = []
+    for topic in topics:
+        for mention in topic["mentions"]:
+            quotes = " ".join(f"[{e['turn_id']}] {e['quote']}" for e in mention["evidence"])
+            lines.append(f"- topic: {topic['topic']}; client feeling: {mention['feeling']}; client said: {quotes}")
+    return "\n".join(lines)
+
+
 class AnalysisError(Exception):
     """Shown to the user as the failure reason (never contains the key or transcript text)."""
 
@@ -58,16 +87,23 @@ class OpenRouter:
         self.client = client or httpx.Client(timeout=httpx.Timeout(120, connect=10))
 
     def ask(self, window: list[dict[str, Any]], roles: dict[str, str], known_topics: list[str]) -> Any:
-        """One exchange -> parsed JSON answer (or None if the answer is not JSON)."""
+        """One exchange -> parsed JSON findings (or None if the answer is not JSON)."""
         user = exchange_text(window, roles)
         if known_topics:
             user = f"Topics found so far: {', '.join(known_topics)}\n\n{user}"
+        return self._complete(SYSTEM_PROMPT, user)
+
+    def ask_questions(self, topics: list[dict[str, Any]]) -> Any:
+        """Validated findings -> parsed JSON follow-up questions (or None)."""
+        return self._complete(QUESTIONS_PROMPT, findings_text(topics))
+
+    def _complete(self, system: str, user: str) -> Any:
         body = {
             "model": self.model,
             "temperature": 0,
             "max_tokens": 1200,
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
         delay = 2.0
         while True:

@@ -17,6 +17,7 @@ from api import db
 from api.auth import current_user
 from api.schemas import (
     BatchResponse,
+    ReviewIn,
     ClipLinkOut,
     ItemResult,
     MediaInput,
@@ -74,6 +75,7 @@ def session_out(row: sqlite3.Row, has_turns: bool) -> SessionOut:
         roles=roles,
         transcript_ready=has_turns,
         transcript_from_cache=None if row["transcript_cache_hit"] is None else bool(row["transcript_cache_hit"]),
+        analysis_from_cache=None if row["analysis_cache_hit"] is None else bool(row["analysis_cache_hit"]),
         result_ready=bool(row["result_key"]) and row["status"] == "finished",
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -234,7 +236,8 @@ class BatchProcessor:
             return ItemResult(index=index, title=item.title, accepted=True, job_id=job_id,
                               stage=stage, status="waiting",
                               message="confirm speaker roles to start the analysis")
-        message = {"job_id": job_id, "transcript_key": transcript_key, "roles": roles.model_dump()}
+        message = {"job_id": job_id, "owner": self.user, "transcript_key": transcript_key,
+                   "roles": roles.model_dump()}
         return self.queue(index, item.title, job_id, stage, ANALYSIS_JOBS, message)
 
     def queue(self, index: int, title: str, job_id: str, stage: str, queue: str, message: dict) -> ItemResult:
@@ -333,7 +336,8 @@ def confirm_roles(
     try:
         request.app.state.publisher.publish(
             ANALYSIS_JOBS,
-            {"job_id": job_id, "transcript_key": row["transcript_key"], "roles": roles.model_dump()},
+            {"job_id": job_id, "owner": user, "transcript_key": row["transcript_key"],
+             "roles": roles.model_dump()},
         )
     except Exception:
         log.exception("could not queue analysis for job %s", job_id)
@@ -343,30 +347,73 @@ def confirm_roles(
     return session_out(db.get_session(conn, job_id, user), True)
 
 
-@router.get("/{job_id}/result")
-def get_result(job_id: str, request: Request,
-               user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
-    """The analysis result once the job has finished (409 before that, with the reason if it failed)."""
-    row = owned_session(job_id, user, conn)
+def finished_result(request: Request, row: sqlite3.Row) -> dict:
+    """The stored analysis result, or 409 with the reason while it is not available."""
     if row["status"] == "failed":
         raise HTTPException(status.HTTP_409_CONFLICT, f"job failed: {row['error_reason'] or 'unknown reason'}")
     if row["status"] != "finished" or not row["result_key"]:
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"result is not ready yet (stage {row['stage']}, status {row['status']})")
-    result = request.app.state.storage.get_json(row["result_key"])
-    # Playback links come from the stored transcript times, never from model text:
-    # YouTube at excerpt_start + turn start, and the stored clip through /clip-url.
+    return request.app.state.storage.get_json(row["result_key"])
+
+
+def result_items(result: dict) -> Iterator[dict]:
+    """Every item the therapist can mark: each finding (mention) and each follow-up question."""
     for topic in result.get("topics", []):
-        for mention in topic.get("mentions", []):
-            for quote in mention.get("evidence", []):
-                quote["link"] = youtube_link(row["youtube_url"], row["excerpt_start"], quote["start"])
+        yield from topic.get("mentions", [])
+    yield from result.get("follow_up_questions", [])
+
+
+@router.get("/{job_id}/result")
+def get_result(job_id: str, request: Request,
+               user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """The analysis result once the job has finished (409 before that, with the reason if it failed).
+    Each finding and question shows the model's reading next to the therapist's own mark."""
+    row = owned_session(job_id, user, conn)
+    result = finished_result(request, row)
+    reviews = db.get_reviews(conn, job_id)
+    marked = {"agree": 0, "disagree": 0}
+    for item in result_items(result):
+        # Playback links come from the stored transcript times, never from model text:
+        # YouTube at excerpt_start + turn start, and the stored clip through /clip-url.
+        for quote in item.get("evidence", []):
+            quote["link"] = youtube_link(row["youtube_url"], row["excerpt_start"], quote["start"])
+        item["therapist_review"] = reviews.get(item.get("id"))
+        if item["therapist_review"]:
+            marked[item["therapist_review"]["verdict"]] += 1
     has_clip = bool(row["clip_key"] or (row["media_key"] and row["media_kind"] == "clip"))
     return {
         "job_id": job_id,
         "title": row["title"],
         "clip_url": f"/sessions/{job_id}/clip-url" if has_clip else None,
+        "review_summary": {"items": sum(1 for _ in result_items(result)), **marked},
         "result": result,
     }
+
+
+@router.put("/{job_id}/reviews/{item_id}")
+def put_review(job_id: str, item_id: str, review: ReviewIn, request: Request,
+               user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Mark one finding or follow-up question (its `id` in the result) as agree or disagree,
+    with an optional short note. Marking again replaces the earlier mark."""
+    row = owned_session(job_id, user, conn)
+    result = finished_result(request, row)
+    if item_id not in {item.get("id") for item in result_items(result)}:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no finding or question with this id in the result")
+    note = review.note.strip() if review.note and review.note.strip() else None
+    db.upsert_review(conn, job_id, item_id, review.verdict, note)
+    log.info("review saved for job %s", job_id)  # never the note
+    return {"job_id": job_id, "item_id": item_id, "verdict": review.verdict, "note": note}
+
+
+@router.delete("/{job_id}/reviews/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_review(job_id: str, item_id: str,
+                  user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Remove the therapist's mark from one item."""
+    owned_session(job_id, user, conn)
+    if not db.delete_review(conn, job_id, item_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "this item has no mark")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{job_id}/clip-url", response_model=ClipLinkOut)

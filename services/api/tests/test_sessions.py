@@ -169,3 +169,71 @@ def test_result_and_topic_search_are_owner_only_with_links(client, fakes):
     # Another user finds nothing and cannot read the result.
     assert client.get("/topics", params={"q": "work"}, headers=USER2).json()["count"] == 0
     assert client.get(f"/sessions/{job_id}/result", headers=USER2).status_code == 404
+
+
+def finished_job_with_result(client, fakes, item_ids=("f-1", "q-1")):
+    from api import db
+    from api.events import handle_event
+
+    storage, _ = fakes
+    job_id = submit(client, USER1, [transcript_item("Reviewed", {"client": "B", "therapist": "A"})]).json()["items"][0]["job_id"]
+    ev = {"turn_id": "t2", "speaker": "B", "role": "client", "start": 4.5, "end": 9.0, "quote": "Better than last week."}
+    storage.put_json(f"results/{job_id}.json", {
+        "topics": [{"topic": "week", "mentions": [{"id": item_ids[0], "feeling": "relief", "start": 4.5,
+                                                   "end": 9.0, "evidence": [ev]}]}],
+        "follow_up_questions": [{"id": item_ids[1], "question": "What made it better?", "reason": "r",
+                                 "evidence": [ev]}]})
+    handle_event(db.connect(client.app.state.settings.sqlite_path), storage,
+                 {"job_id": job_id, "stage": "analysis", "status": "finished", "result_key": f"results/{job_id}.json",
+                  "analysis_cache_hit": True})
+    return job_id
+
+
+def test_therapist_marks_are_shown_next_to_the_model_reading(client, fakes):
+    job_id = finished_job_with_result(client, fakes)
+    assert client.get(f"/sessions/{job_id}", headers=USER1).json()["analysis_from_cache"] is True
+
+    ok = client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER1,
+                    json={"verdict": "disagree", "note": "I read this as calm, not relief"})
+    assert ok.status_code == 200
+    assert client.put(f"/sessions/{job_id}/reviews/q-1", headers=USER1, json={"verdict": "agree"}).status_code == 200
+
+    body = client.get(f"/sessions/{job_id}/result", headers=USER1).json()
+    mention = body["result"]["topics"][0]["mentions"][0]
+    assert mention["feeling"] == "relief"                                    # the model's reading
+    assert mention["therapist_review"]["verdict"] == "disagree"             # next to the therapist's
+    assert mention["therapist_review"]["note"] == "I read this as calm, not relief"
+    assert body["result"]["follow_up_questions"][0]["therapist_review"]["verdict"] == "agree"
+    assert body["review_summary"] == {"items": 2, "agree": 1, "disagree": 1}
+    # Questions get playback links too.
+    assert body["result"]["follow_up_questions"][0]["evidence"][0]["link"].endswith("&t=124")
+
+    # Marking again replaces the mark; removing it works.
+    client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER1, json={"verdict": "agree"})
+    assert client.get(f"/sessions/{job_id}/result", headers=USER1).json()["review_summary"]["agree"] == 2
+    assert client.delete(f"/sessions/{job_id}/reviews/f-1", headers=USER1).status_code == 204
+
+
+def test_marks_are_owner_only_and_validated(client, fakes):
+    job_id = finished_job_with_result(client, fakes)
+    assert client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER2, json={"verdict": "agree"}).status_code == 404
+    assert client.delete(f"/sessions/{job_id}/reviews/f-1", headers=USER2).status_code == 404
+    assert client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER1, json={"verdict": "maybe"}).status_code == 422
+    assert client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER1,
+                      json={"verdict": "agree", "note": "x" * 1001}).status_code == 422
+    assert client.put(f"/sessions/{job_id}/reviews/not-an-item", headers=USER1,
+                      json={"verdict": "agree"}).status_code == 404
+
+
+def test_marks_survive_the_analysis_being_reused_or_rerun(client, fakes):
+    from api.events import handle_event
+    from api import db
+
+    storage, _ = fakes
+    job_id = finished_job_with_result(client, fakes)
+    client.put(f"/sessions/{job_id}/reviews/f-1", headers=USER1, json={"verdict": "agree", "note": "fits"})
+    # The analysis is reported again (cache reuse or a rerun): same content -> same item ids.
+    handle_event(db.connect(client.app.state.settings.sqlite_path), storage,
+                 {"job_id": job_id, "stage": "analysis", "status": "finished", "result_key": f"results/{job_id}.json"})
+    mention = client.get(f"/sessions/{job_id}/result", headers=USER1).json()["result"]["topics"][0]["mentions"][0]
+    assert mention["therapist_review"]["note"] == "fits"

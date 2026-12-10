@@ -40,6 +40,8 @@ ever sees their own sessions; any other session id answers `404`.
 | POST | `/sessions/{job_id}/roles` | Confirm which speaker is the client and which the therapist; queues the analysis |
 | GET | `/sessions/{job_id}/result` | The analysis result once finished (`409` before, with the reason if failed) |
 | GET | `/sessions/{job_id}/clip-url` | Time-limited link to the stored clip |
+| PUT | `/sessions/{job_id}/reviews/{item_id}` | Therapist's mark on a finding or question: `{"verdict":"agree"\|"disagree","note":"..."}` |
+| DELETE | `/sessions/{job_id}/reviews/{item_id}` | Remove that mark |
 | GET | `/topics?q=<text>` | Findings whose topic matches, across your own analysed sessions, with session title, feeling, quote, times and link |
 
 ### Submitting a batch
@@ -155,6 +157,33 @@ the stored transcript, never from the model's text. Findings are grouped by topi
 each mention keeping its own feeling in time order, so changes of feeling stay
 visible. The result (findings and rejected items) is stored in S3 and served by
 `GET /sessions/{job_id}/result`; the api also indexes it for `GET /topics`.
+
+One more model call suggests up to three follow-up questions for the next meeting,
+each with a short reason and the client turns it builds on. They pass the same
+citation check, their quotes and links come from the transcript, and when the
+excerpt gives too little evidence the result says so (`follow_up_note`) instead of
+inventing questions. The prompt leaves clinical decisions to the therapist.
+
+Cache: results are saved under a key made of the owner, the transcript, the roles,
+the prompts' version and the model settings. The same excerpt submitted again with
+the same roles makes no model call (`"analysis_from_cache": true`; the worker logs
+`model_calls=N cache_hits=M`). Changing the roles or a prompt re-runs only the
+analysis; the transcript still comes from the transcription cache.
+
+### Therapist review marks
+
+Every finding (`topics[].mentions[]`) and follow-up question in the result has an
+`id`. The owner can mark it `agree` or `disagree` with an optional note; the
+result then shows the model's reading next to the therapist's mark
+(`therapist_review`) and a `review_summary`. Ids come from the item's content, so
+marks stay attached when the analysis is reused from cache or run again. Marks are
+stored in SQLite (they survive restarts) and notes are never logged.
+
+```bash
+curl -X PUT http://localhost:8000/sessions/<job_id>/reviews/<item_id> \
+  -H "X-API-Key: <user1 key>" -H "Content-Type: application/json" \
+  -d '{"verdict":"disagree","note":"Reads more like cautious relief than confidence"}'
+```
 
 Queues: `media_jobs`, `transcription_jobs`, `analysis_jobs`, `job_events`.
 Messages carry a `job_id` and S3 keys, never file contents. Workers report

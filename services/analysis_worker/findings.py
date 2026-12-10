@@ -5,6 +5,7 @@ it. Everything displayed (quote, speaker, times) is then looked up in this
 session's stored transcript, never taken from the model's text.
 """
 
+import hashlib
 from typing import Any
 
 MIXED = "mixed"
@@ -38,6 +39,33 @@ def role_of(speaker: str, roles: dict[str, str]) -> str:
     return "other"
 
 
+def item_id(prefix: str, *parts: Any) -> str:
+    """A stable id from the item's content: the same finding or question gets the same id
+    when the analysis is reused from cache or run again, so the therapist's marks stay attached."""
+    return f"{prefix}-" + hashlib.sha256(repr(parts).encode()).hexdigest()[:10]
+
+
+def citation_problem(ids: Any, by_id: dict[str, dict], roles: dict[str, str]) -> str | None:
+    """Why these cited turn ids cannot support a statement about the client, or None if they can.
+    Shared by findings and follow-up questions."""
+    if not isinstance(ids, list) or not ids:
+        return "cites no client turn"
+    ids = [str(i) for i in ids]
+    missing = [i for i in ids if i not in by_id]
+    if missing:
+        return f"cites turn ids that are not in this session: {', '.join(missing)}"
+    not_client = [i for i in ids if role_of(by_id[i]["speaker"], roles) != "client"]
+    if not_client:
+        whose = {role_of(by_id[i]["speaker"], roles) for i in not_client}
+        return f"uses {' and '.join(sorted(whose))} turn(s) {', '.join(not_client)} as client evidence"
+    return None
+
+
+def unique(ids: list) -> list[str]:
+    ids = [str(i) for i in ids]
+    return sorted(set(ids), key=ids.index)
+
+
 def validate_findings(
     response: Any, turns: list[dict[str, Any]], roles: dict[str, str]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -55,33 +83,67 @@ def validate_findings(
 
     kept, rejected = [], []
     for item in items:
-        def reject(reason: str) -> None:
-            rejected.append({"item": item, "reason": reason})
-
         if not isinstance(item, dict):
-            reject("the item is not an object")
+            rejected.append({"item": item, "reason": "the item is not an object"})
             continue
         topic = str(item.get("topic") or "").strip().lower()
         feeling = str(item.get("feeling") or "").strip().lower() or UNCLEAR
-        ids = item.get("client_turn_ids")
         if not topic:
-            reject("the item has no topic")
+            rejected.append({"item": item, "reason": "the item has no topic"})
             continue
-        if not isinstance(ids, list) or not ids:
-            reject("the item cites no client turn")
+        problem = citation_problem(item.get("client_turn_ids"), by_id, roles)
+        if problem:
+            rejected.append({"item": item, "reason": f"the item {problem}"
+                             if problem == "cites no client turn" else problem})
             continue
-        ids = [str(i) for i in ids]
-        missing = [i for i in ids if i not in by_id]
-        if missing:
-            reject(f"cites turn ids that are not in this session: {', '.join(missing)}")
-            continue
-        not_client = [i for i in ids if role_of(by_id[i]["speaker"], roles) != "client"]
-        if not_client:
-            whose = {role_of(by_id[i]["speaker"], roles) for i in not_client}
-            reject(f"uses {' and '.join(sorted(whose))} turn(s) {', '.join(not_client)} as client evidence")
-            continue
-        kept.append({"topic": topic, "feeling": feeling, "client_turn_ids": sorted(set(ids), key=ids.index)})
+        kept.append({"topic": topic, "feeling": feeling, "client_turn_ids": unique(item["client_turn_ids"])})
     return kept, rejected
+
+
+MAX_QUESTIONS = 3
+TOO_LITTLE_EVIDENCE = "the excerpt gives too little evidence to suggest follow-up questions"
+
+
+def validate_questions(
+    response: Any, turns: list[dict[str, Any]], roles: dict[str, str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Check suggested follow-up questions with the same citation rules as findings.
+
+    Returns (kept, rejected, note). At most three questions are kept; each needs a
+    question, a short reason and client turns that it builds on. `note` explains
+    when no question can be suggested.
+    """
+    by_id = {t["id"]: t for t in turns}
+    items = response.get("questions") if isinstance(response, dict) else None
+    if not isinstance(items, list):
+        return [], [{"item": None, "reason": "the model response has no list of questions"}], TOO_LITTLE_EVIDENCE
+
+    kept, rejected = [], []
+    for item in items:
+        if not isinstance(item, dict):
+            rejected.append({"item": item, "reason": "the question is not an object"})
+            continue
+        question = str(item.get("question") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if not question or not reason:
+            rejected.append({"item": item, "reason": "the question has no text or no reason"})
+            continue
+        problem = citation_problem(item.get("client_turn_ids"), by_id, roles)
+        if problem:
+            rejected.append({"item": item, "reason": f"the question {problem}"
+                             if problem == "cites no client turn" else problem})
+            continue
+        if len(kept) == MAX_QUESTIONS:
+            rejected.append({"item": item, "reason": f"more than {MAX_QUESTIONS} questions were suggested"})
+            continue
+        kept.append({
+            "id": item_id("q", question),
+            "question": question[:300],
+            "reason": reason[:300],
+            "evidence": evidence(unique(item["client_turn_ids"]), turns, roles),
+        })
+    note = None if kept else TOO_LITTLE_EVIDENCE
+    return kept, rejected, note
 
 
 def evidence(turn_ids: list[str], turns: list[dict[str, Any]], roles: dict[str, str]) -> list[dict[str, Any]]:
@@ -114,6 +176,7 @@ def group_by_topic(kept: list[dict[str, Any]], turns: list[dict[str, Any]], role
         seen.add(key)
         quotes = evidence(finding["client_turn_ids"], turns, roles)
         mention = {
+            "id": item_id("f", finding["topic"], finding["feeling"], tuple(sorted(finding["client_turn_ids"]))),
             "feeling": finding["feeling"],
             "start": quotes[0]["start"],
             "end": quotes[-1]["end"],

@@ -122,6 +122,8 @@ class SessionOut(BaseModel):
     transcript_ready: bool
     transcript_from_cache: bool | None = Field(
         None, description="true when the transcript was reused instead of calling Deepgram again")
+    analysis_from_cache: bool | None = Field(
+        None, description="true when the analysis was reused instead of calling the model again")
     result_ready: bool
     created_at: str
     updated_at: str
@@ -151,3 +153,10 @@ class TranscriptOut(BaseModel):
 class ClipLinkOut(BaseModel):
     url: str
     expires_in_seconds: int
+
+
+class ReviewIn(Strict):
+    """The therapist's mark on one finding or follow-up question."""
+
+    verdict: Literal["agree", "disagree"]
+    note: str | None = Field(None, max_length=1000)

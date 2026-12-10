@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_key    TEXT,
     result_key        TEXT,
     transcript_cache_hit INTEGER,
+    analysis_cache_hit INTEGER,
     client_speaker    TEXT,
     therapist_speaker TEXT
 );
@@ -66,6 +67,18 @@ CREATE TABLE IF NOT EXISTS findings (
     end       REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS findings_job ON findings(job_id);
+
+-- The therapist's own marks on analysis items (findings and follow-up questions).
+-- item_id is derived from the item's content, so marks stay attached when the same
+-- analysis is reused from cache or run again.
+CREATE TABLE IF NOT EXISTS reviews (
+    job_id     TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    item_id    TEXT NOT NULL,
+    verdict    TEXT NOT NULL CHECK (verdict IN ('agree', 'disagree')),
+    note       TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (job_id, item_id)
+);
 
 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, created_at);
 """
@@ -96,6 +109,7 @@ def init_db(path: str) -> None:
             for table, column, kind in (
                 ("sessions", "audio_key", "TEXT"),
                 ("sessions", "transcript_cache_hit", "INTEGER"),
+                ("sessions", "analysis_cache_hit", "INTEGER"),
                 ("turns", "turn_id", "TEXT"),
             ):
                 existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -211,9 +225,9 @@ def apply_event(
         for column in ("clip_key", "audio_key", "transcript_key", "result_key"):
             if event.get(column):
                 conn.execute(f"UPDATE sessions SET {column} = ? WHERE job_id = ?", (event[column], job_id))
-        if isinstance(event.get("transcript_cache_hit"), bool):
-            conn.execute("UPDATE sessions SET transcript_cache_hit = ? WHERE job_id = ?",
-                         (int(event["transcript_cache_hit"]), job_id))
+        for flag in ("transcript_cache_hit", "analysis_cache_hit"):
+            if isinstance(event.get(flag), bool):
+                conn.execute(f"UPDATE sessions SET {flag} = ? WHERE job_id = ?", (int(event[flag]), job_id))
         if findings is not None:
             conn.execute("DELETE FROM findings WHERE job_id = ?", (job_id,))
             conn.executemany(
@@ -237,7 +251,7 @@ def apply_event(
 SESSION_COLUMNS = """
     j.job_id, j.owner, j.title, j.stage, j.status, j.error_reason, j.created_at, j.updated_at,
     s.youtube_url, s.excerpt_start, s.excerpt_duration, s.input_type, s.media_kind,
-    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.transcript_cache_hit, s.client_speaker, s.therapist_speaker
+    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.transcript_cache_hit, s.analysis_cache_hit, s.client_speaker, s.therapist_speaker
 """
 
 
@@ -276,3 +290,23 @@ def search_findings(conn: sqlite3.Connection, owner: str, query: str, limit: int
         " ORDER BY j.created_at DESC, f.start LIMIT ?",
         (owner, pattern, limit),
     ).fetchall()
+
+
+def upsert_review(conn: sqlite3.Connection, job_id: str, item_id: str, verdict: str, note: str | None) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO reviews (job_id, item_id, verdict, note, updated_at) VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (job_id, item_id) DO UPDATE SET verdict = excluded.verdict,"
+            " note = excluded.note, updated_at = excluded.updated_at",
+            (job_id, item_id, verdict, note, utc_now()),
+        )
+
+
+def delete_review(conn: sqlite3.Connection, job_id: str, item_id: str) -> bool:
+    with conn:
+        return conn.execute("DELETE FROM reviews WHERE job_id = ? AND item_id = ?", (job_id, item_id)).rowcount > 0
+
+
+def get_reviews(conn: sqlite3.Connection, job_id: str) -> dict[str, dict[str, Any]]:
+    rows = conn.execute("SELECT item_id, verdict, note, updated_at FROM reviews WHERE job_id = ?", (job_id,))
+    return {r["item_id"]: {"verdict": r["verdict"], "note": r["note"], "updated_at": r["updated_at"]} for r in rows}
