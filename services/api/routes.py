@@ -354,7 +354,19 @@ def get_result(job_id: str, request: Request,
         raise HTTPException(status.HTTP_409_CONFLICT,
                             f"result is not ready yet (stage {row['stage']}, status {row['status']})")
     result = request.app.state.storage.get_json(row["result_key"])
-    return {"job_id": job_id, "result": result}
+    # Playback links come from the stored transcript times, never from model text:
+    # YouTube at excerpt_start + turn start, and the stored clip through /clip-url.
+    for topic in result.get("topics", []):
+        for mention in topic.get("mentions", []):
+            for quote in mention.get("evidence", []):
+                quote["link"] = youtube_link(row["youtube_url"], row["excerpt_start"], quote["start"])
+    has_clip = bool(row["clip_key"] or (row["media_key"] and row["media_kind"] == "clip"))
+    return {
+        "job_id": job_id,
+        "title": row["title"],
+        "clip_url": f"/sessions/{job_id}/clip-url" if has_clip else None,
+        "result": result,
+    }
 
 
 @router.get("/{job_id}/clip-url", response_model=ClipLinkOut)
@@ -368,3 +380,38 @@ def get_clip_url(job_id: str, request: Request, response: Response,
     ttl = request.app.state.settings.clip_url_ttl_seconds
     response.headers["Cache-Control"] = "no-store"  # the link is private
     return ClipLinkOut(url=request.app.state.storage.presigned_get_url(key, ttl), expires_in_seconds=ttl)
+
+
+# ---------------------------------------------------------------- topic search
+
+topics_router = APIRouter(prefix="/topics", tags=["topics"])
+
+
+@topics_router.get("")
+def search_topics(q: str, user: str = Depends(current_user), conn: sqlite3.Connection = Depends(get_db)):
+    """Examples of a topic across the caller's own analysed sessions, with the session
+    title, the client's feeling, the quote, times and a playback link in each match."""
+    q = q.strip()
+    if not 1 <= len(q) <= 100:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "q must be 1 to 100 characters")
+    matches = []
+    for row in db.search_findings(conn, user, q):
+        turn_ids = json.loads(row["turn_ids"])
+        texts = {t["id"]: t for t in db.get_turns(conn, row["job_id"])}
+        evidence = [
+            {"turn_id": i, "start": texts[i]["start"], "end": texts[i]["end"], "quote": texts[i]["text"],
+             "link": youtube_link(row["youtube_url"], row["excerpt_start"], texts[i]["start"])}
+            for i in turn_ids if i in texts
+        ]
+        matches.append({
+            "job_id": row["job_id"],
+            "session_title": row["title"],
+            "topic": row["topic"],
+            "feeling": row["feeling"],
+            "feeling_note": "the feeling could not be told from this part of the excerpt"
+            if row["feeling"] == "unclear" else None,
+            "start": row["start"],
+            "end": row["end"],
+            "evidence": evidence,
+        })
+    return {"query": q, "count": len(matches), "matches": matches}

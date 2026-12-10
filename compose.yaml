@@ -106,7 +106,8 @@ services:
     environment:
       <<: *common-env
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-google/gemini-3.1-flash-lite}
+      ANALYSIS_MAX_CALLS: ${ANALYSIS_MAX_CALLS:-5}
     depends_on: *depends-on-infra
     restart: unless-stopped
 

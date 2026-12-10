@@ -25,6 +25,19 @@ def load_transcript(storage: Storage, key: str) -> list[dict[str, Any]]:
         raise ValueError("transcript in S3 is not in the expected format") from None
 
 
+def load_findings(storage: Storage, key: str) -> list[dict[str, Any]]:
+    """One row per mention of the analysis result (topic, feeling, cited turns, times)."""
+    result = storage.get_json(key)
+    try:
+        return [
+            {"topic": topic["topic"], "feeling": m["feeling"], "start": m["start"], "end": m["end"],
+             "turn_ids": [e["turn_id"] for e in m["evidence"]]}
+            for topic in result["topics"] for m in topic["mentions"]
+        ]
+    except (KeyError, TypeError):
+        raise ValueError("analysis result in S3 is not in the expected format") from None
+
+
 def handle_event(conn, storage: Storage, event: dict[str, Any]) -> None:
     if event.get("status") not in STATUSES:
         raise ValueError(f"invalid status in event for job {event['job_id']}")
@@ -33,7 +46,11 @@ def handle_event(conn, storage: Storage, event: dict[str, Any]) -> None:
     # owner can read it right away and confirm speaker roles.
     if event.get("transcript_key") and event["status"] == "finished":
         turns = load_transcript(storage, event["transcript_key"])
-    if not db.apply_event(conn, event, turns):
+    findings = None
+    # The analysis worker reports its result; index the findings for topic search.
+    if event.get("result_key") and event["status"] == "finished":
+        findings = load_findings(storage, event["result_key"])
+    if not db.apply_event(conn, event, turns, findings):
         log.warning("event for unknown job %s ignored", event["job_id"])
 
 

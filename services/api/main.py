@@ -10,7 +10,7 @@ from api import db
 from api.adapters import Publisher, RabbitPublisher, S3Storage, Storage
 from api.auth import parse_api_keys
 from api.events import start_event_consumer
-from api.routes import router
+from api.routes import router, topics_router
 from common.config import Settings, load_settings
 from common.logging_setup import setup_logging
 from common.rabbitmq import connect, declare_queues
@@ -50,6 +50,7 @@ def create_app(
     app.state.storage = storage
     app.state.publisher = publisher
     app.include_router(router)
+    app.include_router(topics_router)
 
     def _probe(check) -> dict:
         try:

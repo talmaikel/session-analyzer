@@ -1,5 +1,6 @@
 """SQLite storage for jobs, session metadata and transcript turns."""
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +55,17 @@ CREATE TABLE IF NOT EXISTS turns (
     text     TEXT NOT NULL,
     PRIMARY KEY (job_id, idx)
 );
+
+-- Findings of the analysis, one row per mention, for searching topics across sessions.
+CREATE TABLE IF NOT EXISTS findings (
+    job_id    TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    topic     TEXT NOT NULL,
+    feeling   TEXT NOT NULL,
+    turn_ids  TEXT NOT NULL,   -- JSON list of the client turn ids that support it
+    start     REAL NOT NULL,
+    end       REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS findings_job ON findings(job_id);
 
 CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, created_at);
 """
@@ -176,7 +188,10 @@ def set_roles(conn: sqlite3.Connection, job_id: str, client: str, therapist: str
 
 
 def apply_event(
-    conn: sqlite3.Connection, event: dict, turns: list[dict[str, Any]] | None = None
+    conn: sqlite3.Connection,
+    event: dict,
+    turns: list[dict[str, Any]] | None = None,
+    findings: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Apply a job_events message. Returns False if the job is unknown.
 
@@ -199,6 +214,13 @@ def apply_event(
         if isinstance(event.get("transcript_cache_hit"), bool):
             conn.execute("UPDATE sessions SET transcript_cache_hit = ? WHERE job_id = ?",
                          (int(event["transcript_cache_hit"]), job_id))
+        if findings is not None:
+            conn.execute("DELETE FROM findings WHERE job_id = ?", (job_id,))
+            conn.executemany(
+                "INSERT INTO findings (job_id, topic, feeling, turn_ids, start, end) VALUES (?, ?, ?, ?, ?, ?)",
+                [(job_id, f["topic"], f["feeling"], json.dumps(f["turn_ids"]), f["start"], f["end"])
+                 for f in findings],
+            )
         if turns is not None:
             _insert_turns(conn, job_id, turns)
             # A finished transcript needs the owner to confirm speaker roles before analysis.
@@ -241,4 +263,16 @@ def get_turns(conn: sqlite3.Connection, job_id: str) -> list[sqlite3.Row]:
         "SELECT COALESCE(turn_id, 't' || (idx + 1)) AS id, speaker, start, end, text"
         " FROM turns WHERE job_id = ? ORDER BY idx",
         (job_id,),
+    ).fetchall()
+
+
+def search_findings(conn: sqlite3.Connection, owner: str, query: str, limit: int = 100) -> list[sqlite3.Row]:
+    """Findings whose topic contains `query`, in the caller's own sessions only."""
+    pattern = "%" + query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    return conn.execute(
+        "SELECT f.job_id, j.title, s.youtube_url, s.excerpt_start, f.topic, f.feeling, f.turn_ids, f.start, f.end"
+        " FROM findings f JOIN jobs j USING (job_id) JOIN sessions s USING (job_id)"
+        " WHERE j.owner = ? AND f.topic LIKE ? ESCAPE '\\'"
+        " ORDER BY j.created_at DESC, f.start LIMIT ?",
+        (owner, pattern, limit),
     ).fetchall()

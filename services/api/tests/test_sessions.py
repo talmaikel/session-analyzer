@@ -136,3 +136,36 @@ def test_transcript_from_a_media_job_is_not_ready_at_first(client):
     job_id = submit(client, USER1, [media_item("Video", "v")], files={"v": audio_file()}).json()["items"][0]["job_id"]
     assert client.get(f"/sessions/{job_id}/transcript", headers=USER1).status_code == 409
     assert client.get(f"/sessions/{job_id}/clip-url", headers=USER1).status_code == 409
+
+
+def test_result_and_topic_search_are_owner_only_with_links(client, fakes):
+    from api import db
+    from api.events import handle_event
+
+    storage, _ = fakes
+    job_id = submit(client, USER1, [transcript_item("Session A", {"client": "B", "therapist": "A"})]).json()["items"][0]["job_id"]
+    assert client.get(f"/sessions/{job_id}/result", headers=USER1).status_code == 409
+
+    # What the analysis worker stores and reports (fictional).
+    storage.put_json(f"results/{job_id}.json", {"topics": [{
+        "topic": "work", "feelings_in_order": ["relief"], "feeling_changed": False,
+        "mentions": [{"feeling": "relief", "start": 4.5, "end": 9.0,
+                      "evidence": [{"turn_id": "t2", "speaker": "B", "role": "client", "start": 4.5,
+                                    "end": 9.0, "quote": "Better than last week."}]}]}]})
+    conn = db.connect(client.app.state.settings.sqlite_path)
+    handle_event(conn, storage, {"job_id": job_id, "stage": "analysis", "status": "finished",
+                                 "result_key": f"results/{job_id}.json"})
+
+    result = client.get(f"/sessions/{job_id}/result", headers=USER1).json()
+    quote = result["result"]["topics"][0]["mentions"][0]["evidence"][0]
+    assert quote["link"] == "https://www.youtube.com/watch?v=abc123&t=124"  # 120 + 4.5
+
+    found = client.get("/topics", params={"q": "wor"}, headers=USER1).json()
+    assert found["count"] == 1
+    match = found["matches"][0]
+    assert (match["session_title"], match["feeling"]) == ("Session A", "relief")
+    assert match["evidence"][0]["quote"] == "Better than last week."
+
+    # Another user finds nothing and cannot read the result.
+    assert client.get("/topics", params={"q": "work"}, headers=USER2).json()["count"] == 0
+    assert client.get(f"/sessions/{job_id}/result", headers=USER2).status_code == 404

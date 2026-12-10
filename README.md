@@ -2,8 +2,7 @@
 
 Backend that helps a psychologist review a therapy session. Four Python services
 (api, media_worker, transcription_worker, analysis_worker) exchange jobs through
-RabbitMQ and store files in SeaweedFS (S3 API). The media and transcription
-workers are implemented; the analysis worker is still a stub.
+RabbitMQ and store files in SeaweedFS (S3 API).
 
 ## Run
 
@@ -22,7 +21,8 @@ curl http://localhost:8000/health
 docker run --rm -v "$PWD":/src -w /src -e PYTHONPATH=/src:/src/services python:3.12-slim sh -c \
   "pip install -q -r services/api/requirements.txt -r services/api/requirements-dev.txt \
    -r services/transcription_worker/requirements.txt \
-   && python -m pytest -q common/tests services/api/tests services/transcription_worker/tests"
+   && python -m pytest -q common/tests services/api/tests services/transcription_worker/tests \
+      services/analysis_worker/tests"
 ```
 
 ## API
@@ -40,6 +40,7 @@ ever sees their own sessions; any other session id answers `404`.
 | POST | `/sessions/{job_id}/roles` | Confirm which speaker is the client and which the therapist; queues the analysis |
 | GET | `/sessions/{job_id}/result` | The analysis result once finished (`409` before, with the reason if failed) |
 | GET | `/sessions/{job_id}/clip-url` | Time-limited link to the stored clip |
+| GET | `/topics?q=<text>` | Findings whose topic matches, across your own analysed sessions, with session title, feeling, quote, times and link |
 
 ### Submitting a batch
 
@@ -137,6 +138,23 @@ again reuses it without calling Deepgram; the session shows
 `"transcript_from_cache": true` and the worker logs `deepgram_calls=N cache_hits=M`.
 Timeouts, rate limits and 5xx errors are retried with backoff; other errors fail the
 job with a reason (never containing the key or transcript text).
+
+### Analysis worker
+
+For each `analysis_jobs` message it reads the stored transcript and the confirmed
+roles, splits the turns into short overlapping exchanges (at most
+`ANALYSIS_MAX_CALLS` model calls per job) and asks the model (OpenRouter,
+`OPENROUTER_MODEL`) for JSON findings: a topic, the client's feeling (`mixed` and
+`unclear` are allowed) and the ids of the client turns that show it.
+
+`validate_findings` checks every item against this session's transcript and
+rejects, with a reason, items that cite no client turn, cite an id that is not in
+the session, or use a therapist turn as client evidence; valid items of the same
+answer are kept. Quotes, speakers, times and playback links are then taken from
+the stored transcript, never from the model's text. Findings are grouped by topic,
+each mention keeping its own feeling in time order, so changes of feeling stay
+visible. The result (findings and rejected items) is stored in S3 and served by
+`GET /sessions/{job_id}/result`; the api also indexes it for `GET /topics`.
 
 Queues: `media_jobs`, `transcription_jobs`, `analysis_jobs`, `job_events`.
 Messages carry a `job_id` and S3 keys, never file contents. Workers report
