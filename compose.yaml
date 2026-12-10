@@ -94,6 +94,8 @@ services:
     environment:
       <<: *common-env
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_MODEL: ${DEEPGRAM_MODEL:-nova-3}
+      DEEPGRAM_LANGUAGE: ${DEEPGRAM_LANGUAGE:-en}
     depends_on: *depends-on-infra
     restart: unless-stopped
 

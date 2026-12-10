@@ -73,6 +73,7 @@ def session_out(row: sqlite3.Row, has_turns: bool) -> SessionOut:
         media_kind=row["media_kind"],
         roles=roles,
         transcript_ready=has_turns,
+        transcript_from_cache=None if row["transcript_cache_hit"] is None else bool(row["transcript_cache_hit"]),
         result_ready=bool(row["result_key"]) and row["status"] == "finished",
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -199,6 +200,7 @@ class BatchProcessor:
         )
         message = {
             "job_id": job_id,
+            "owner": self.user,  # lets later stages cache per user
             "media_key": media_key,
             "media_kind": item.input.media_kind,
             "excerpt_start": item.excerpt_start,
@@ -208,7 +210,8 @@ class BatchProcessor:
 
     def transcript_item(self, index: int, item: SessionItem) -> ItemResult:
         job_id = str(uuid.uuid4())
-        turns = [t.model_dump() for t in item.input.turns]
+        # Same turn format as the transcription worker's: id, speaker, start, end, text.
+        turns = [{"id": db.turn_id(i), **t.model_dump()} for i, t in enumerate(item.input.turns)]
         roles = item.input.roles
         transcript_key = f"transcripts/{job_id}.json"
         try:

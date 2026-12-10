@@ -120,12 +120,21 @@ class SessionOut(BaseModel):
     media_kind: str | None
     roles: Roles | None
     transcript_ready: bool
+    transcript_from_cache: bool | None = Field(
+        None, description="true when the transcript was reused instead of calling Deepgram again")
     result_ready: bool
     created_at: str
     updated_at: str
 
 
+class StoredTurn(Turn):
+    """A turn as workers store it in S3: with its id."""
+
+    id: str = Field(min_length=1, max_length=20)
+
+
 class TurnOut(BaseModel):
+    id: str
     speaker: str
     start: float
     end: float

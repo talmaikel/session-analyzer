@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     audio_key         TEXT,
     transcript_key    TEXT,
     result_key        TEXT,
+    transcript_cache_hit INTEGER,
     client_speaker    TEXT,
     therapist_speaker TEXT
 );
@@ -46,6 +47,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS turns (
     job_id   TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
     idx      INTEGER NOT NULL,
+    turn_id  TEXT,
     speaker  TEXT NOT NULL,
     start    REAL NOT NULL,
     end      REAL NOT NULL,
@@ -79,10 +81,14 @@ def init_db(path: str) -> None:
         with conn:
             conn.executescript(SCHEMA)
             # Columns added after the first release: add them to existing databases.
-            existing = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
-            for column in ("audio_key",):
+            for table, column, kind in (
+                ("sessions", "audio_key", "TEXT"),
+                ("sessions", "transcript_cache_hit", "INTEGER"),
+                ("turns", "turn_id", "TEXT"),
+            ):
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
                 if column not in existing:
-                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     finally:
         conn.close()
 
@@ -137,11 +143,17 @@ def create_session(
             _insert_turns(conn, job_id, turns)
 
 
+def turn_id(index: int) -> str:
+    """Stable id of a turn inside its session: t1, t2, ..."""
+    return f"t{index + 1}"
+
+
 def _insert_turns(conn: sqlite3.Connection, job_id: str, turns: list[dict[str, Any]]) -> None:
     conn.execute("DELETE FROM turns WHERE job_id = ?", (job_id,))
     conn.executemany(
-        "INSERT INTO turns (job_id, idx, speaker, start, end, text) VALUES (?, ?, ?, ?, ?, ?)",
-        [(job_id, i, t["speaker"], t["start"], t["end"], t["text"]) for i, t in enumerate(turns)],
+        "INSERT INTO turns (job_id, idx, turn_id, speaker, start, end, text) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(job_id, i, t.get("id") or turn_id(i), t["speaker"], t["start"], t["end"], t["text"])
+         for i, t in enumerate(turns)],
     )
 
 
@@ -184,6 +196,9 @@ def apply_event(
         for column in ("clip_key", "audio_key", "transcript_key", "result_key"):
             if event.get(column):
                 conn.execute(f"UPDATE sessions SET {column} = ? WHERE job_id = ?", (event[column], job_id))
+        if isinstance(event.get("transcript_cache_hit"), bool):
+            conn.execute("UPDATE sessions SET transcript_cache_hit = ? WHERE job_id = ?",
+                         (int(event["transcript_cache_hit"]), job_id))
         if turns is not None:
             _insert_turns(conn, job_id, turns)
             # A finished transcript needs the owner to confirm speaker roles before analysis.
@@ -200,7 +215,7 @@ def apply_event(
 SESSION_COLUMNS = """
     j.job_id, j.owner, j.title, j.stage, j.status, j.error_reason, j.created_at, j.updated_at,
     s.youtube_url, s.excerpt_start, s.excerpt_duration, s.input_type, s.media_kind,
-    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.client_speaker, s.therapist_speaker
+    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.transcript_cache_hit, s.client_speaker, s.therapist_speaker
 """
 
 
@@ -223,5 +238,7 @@ def list_sessions(conn: sqlite3.Connection, owner: str) -> list[sqlite3.Row]:
 
 def get_turns(conn: sqlite3.Connection, job_id: str) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT speaker, start, end, text FROM turns WHERE job_id = ? ORDER BY idx", (job_id,)
+        "SELECT COALESCE(turn_id, 't' || (idx + 1)) AS id, speaker, start, end, text"
+        " FROM turns WHERE job_id = ? ORDER BY idx",
+        (job_id,),
     ).fetchall()

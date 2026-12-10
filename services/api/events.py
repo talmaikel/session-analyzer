@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from api import db
 from api.adapters import Storage
-from api.schemas import Turn
+from api.schemas import StoredTurn
 from common.config import Settings
 from common.rabbitmq import JOB_EVENTS, STATUSES, Outbox, connect, consume, declare_queues
 from common.retry import retry_with_backoff
@@ -20,7 +20,7 @@ def load_transcript(storage: Storage, key: str) -> list[dict[str, Any]]:
     """Read a worker's transcript from S3 and validate its turns."""
     data = storage.get_json(key)
     try:
-        return [Turn.model_validate(t).model_dump() for t in data["turns"]]
+        return [StoredTurn.model_validate(t).model_dump() for t in data["turns"]]
     except (KeyError, TypeError, ValidationError):
         raise ValueError("transcript in S3 is not in the expected format") from None
 

@@ -7,6 +7,7 @@ then extracts the clip's audio, stores both in SeaweedFS (S3), reports the keys 
 job_events and hands the job to transcription_jobs with the audio key.
 """
 
+import hashlib
 import logging
 import tempfile
 from pathlib import Path, PurePath
@@ -33,6 +34,14 @@ def fmt(seconds: float) -> str:
     return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def read_job(message: dict[str, Any]) -> tuple[str, str, float, float]:
     try:
         media_key = str(message["media_key"])
@@ -52,6 +61,7 @@ def prepare(job_id: str, message: dict[str, Any], workdir: Path) -> dict[str, st
     src = workdir / f"source{PurePath(media_key).suffix.lower()}"
     s3.download_file(settings.s3_bucket, media_key, str(src))
 
+    source_sha256 = sha256_file(src)
     info = probe(src)
     if not info.has_audio:
         raise MediaError("the uploaded file has no audio track")
@@ -76,7 +86,7 @@ def prepare(job_id: str, message: dict[str, Any], workdir: Path) -> dict[str, st
     extract_audio(clip, audio)
     audio_key = f"audio/{job_id}.flac"
     s3.upload_file(str(audio), settings.s3_bucket, audio_key, ExtraArgs={"ContentType": "audio/flac"})
-    return {"clip_key": clip_key, "audio_key": audio_key}
+    return {"clip_key": clip_key, "audio_key": audio_key, "source_sha256": source_sha256}
 
 
 def handle(outbox: Outbox, message: dict[str, Any]) -> None:
@@ -96,8 +106,17 @@ def handle(outbox: Outbox, message: dict[str, Any]) -> None:
         return
 
     # Report first, then hand off, so the api never sees transcription events before this one.
-    outbox.event(job_id, "transcription", "waiting", **keys)
-    outbox.publish(TRANSCRIPTION_JOBS, {"job_id": job_id, "audio_key": keys["audio_key"]})
+    outbox.event(job_id, "transcription", "waiting", clip_key=keys["clip_key"], audio_key=keys["audio_key"])
+    outbox.publish(TRANSCRIPTION_JOBS, {
+        "job_id": job_id,
+        "audio_key": keys["audio_key"],
+        # What identifies "the same excerpt": lets transcription reuse an earlier transcript.
+        "owner": message.get("owner"),
+        "source_sha256": keys["source_sha256"],
+        "media_kind": message.get("media_kind"),
+        "excerpt_start": message.get("excerpt_start"),
+        "excerpt_duration": message.get("excerpt_duration"),
+    })
     log.info("job %s: media ready, queued for transcription", job_id)
 
 

@@ -2,8 +2,8 @@
 
 Backend that helps a psychologist review a therapy session. Four Python services
 (api, media_worker, transcription_worker, analysis_worker) exchange jobs through
-RabbitMQ and store files in SeaweedFS (S3 API). The media worker is implemented;
-the transcription and analysis workers are still stubs.
+RabbitMQ and store files in SeaweedFS (S3 API). The media and transcription
+workers are implemented; the analysis worker is still a stub.
 
 ## Run
 
@@ -20,7 +20,9 @@ curl http://localhost:8000/health
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src -e PYTHONPATH=/src:/src/services python:3.12-slim sh -c \
-  "pip install -q -r services/api/requirements.txt -r services/api/requirements-dev.txt && python -m pytest -q common/tests services/api/tests"
+  "pip install -q -r services/api/requirements.txt -r services/api/requirements-dev.txt \
+   -r services/transcription_worker/requirements.txt \
+   && python -m pytest -q common/tests services/api/tests services/transcription_worker/tests"
 ```
 
 ## API
@@ -118,6 +120,23 @@ stores the clip under `clips/` and the audio under `audio/`, reports the keys on
 the audio key. Problems are reported as a failed media stage with a reason, for
 example `the excerpt starts at 00:01:30 but the uploaded video is only 00:01:00 long`.
 Handlers run in a separate thread so long FFmpeg runs do not break the RabbitMQ heartbeat.
+
+### Transcription worker
+
+For each `transcription_jobs` message it sends the excerpt's audio to Deepgram
+(pre-recorded API, `diarize=true`, `utterances=true`) and turns the utterances into
+speaker turns: `id` (`t1`, `t2`, ...), `speaker` (`SPEAKER_0`, ...), `text`, `start`,
+`end` in seconds from the start of the excerpt (consecutive utterances of one speaker
+are merged). The transcript is stored in S3 and reported on `job_events`; the api
+loads the turns and the job waits at stage `roles` for the owner to confirm who is
+the client and who the therapist.
+
+Cache: transcripts are also saved under a key made of the owner, the SHA-256 of the
+uploaded file, the excerpt and the Deepgram settings. Submitting the same excerpt
+again reuses it without calling Deepgram; the session shows
+`"transcript_from_cache": true` and the worker logs `deepgram_calls=N cache_hits=M`.
+Timeouts, rate limits and 5xx errors are retried with backoff; other errors fail the
+job with a reason (never containing the key or transcript text).
 
 Queues: `media_jobs`, `transcription_jobs`, `analysis_jobs`, `job_events`.
 Messages carry a `job_id` and S3 keys, never file contents. Workers report
