@@ -93,6 +93,50 @@ curl -X POST http://localhost:8000/sessions \
   -d '{"sessions":[{"title":"Session 7","youtube_url":"https://youtu.be/xyz789","excerpt_start":300,"excerpt_duration":20,"input":{"type":"transcript","turns":[{"speaker":"A","start":0,"end":6,"text":"What brings you here?"},{"speaker":"B","start":6,"end":15,"text":"I feel stuck at work."}]}}]}'
 ```
 
+#### The requests used for the three test sessions
+
+The media file and the transcripts stay outside the repo (`../media/`) and are never committed.
+
+Session 3 is a local full video (a multipart upload). The worker cuts the 00:00:49–00:04:34 excerpt from it:
+
+```bash
+curl -X POST http://localhost:8000/sessions \
+  -H "X-API-Key: <user1 key>" \
+  -F 'metadata={"sessions":[{"title":"Session 3 - Hiring worry","youtube_url":"https://www.youtube.com/watch?v=Gbt41Zn8qSU","excerpt_start":49,"excerpt_duration":225,"input":{"type":"media","media_kind":"full_video","file_field":"video"}}]}' \
+  -F "video=@../media/session3.mp4;type=video/mp4"
+```
+
+Sessions 1 and 2 are uploaded transcripts sent in one JSON batch. The roles are included, so both go straight to analysis:
+
+```bash
+curl -X POST http://localhost:8000/sessions \
+  -H "X-API-Key: <user1 key>" -H "Content-Type: application/json" \
+  --data-binary @../media/sessions_1_2_batch.json
+```
+
+`sessions_1_2_batch.json` has this shape (turns shortened here):
+
+```json
+{"sessions": [
+  {"title": "Session 1 - Work opportunities and social anxiety",
+   "youtube_url": "https://www.youtube.com/watch?v=XH2tF8oB3cw",
+   "excerpt_start": 240, "excerpt_duration": 180,
+   "input": {"type": "transcript",
+             "turns": [{"speaker": "THERAPIST", "start": 0.0, "end": 11.5, "text": "..."},
+                       {"speaker": "CLIENT", "start": 11.5, "end": 57.5, "text": "..."}],
+             "roles": {"client": "CLIENT", "therapist": "THERAPIST"}}},
+  {"title": "Session 2 - Workplace conflict",
+   "youtube_url": "https://www.youtube.com/watch?v=zyIN61kQ6VY",
+   "excerpt_start": 421, "excerpt_duration": 169,
+   "input": {"type": "transcript", "turns": ["..."],
+             "roles": {"client": "CLIENT", "therapist": "THERAPIST"}}}
+]}
+```
+
+Turn times are seconds from the excerpt start. The turns were built from the videos'
+YouTube captions (only the cues inside the excerpt), with the speakers labelled by
+reading the dialogue.
+
 ```bash
 curl http://localhost:8000/sessions -H "X-API-Key: <user1 key>"
 ```
