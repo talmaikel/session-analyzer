@@ -42,9 +42,30 @@ class FakeStorage:
 class FakePublisher:
     def __init__(self) -> None:
         self.messages: list[tuple[str, dict]] = []
+        self.headers: list[dict] = []  # trace context the real publisher would put in the headers
 
     def publish(self, queue, message) -> None:
+        from common.tracing import inject_headers
+
         self.messages.append((queue, message))
+        self.headers.append(inject_headers())
+
+
+@pytest.fixture(scope="session")
+def spans():
+    """Every span the tests create, kept in memory."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = trace.get_tracer_provider()
+    if not isinstance(provider, TracerProvider):  # importing api.main normally installs one
+        provider = TracerProvider()
+        trace.set_tracer_provider(provider)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return exporter
 
 
 @pytest.fixture

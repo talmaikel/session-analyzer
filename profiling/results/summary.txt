@@ -1,0 +1,7 @@
+function: analysis_worker.findings.group_by_topic (after validate_findings)
+input:    profiling/input_fictional.json (4000 turns, 3000 findings)
+before:   0.360 s
+after:    0.023 s  (15.6x faster)
+output sha256 before: 2eed74a22a6801b4df5935ecae06c6e4f4f70c1af81ad958d02b673191df2f18
+output sha256 after:  2eed74a22a6801b4df5935ecae06c6e4f4f70c1af81ad958d02b673191df2f18
+outputs identical: yes

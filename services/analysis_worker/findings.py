@@ -140,15 +140,21 @@ def validate_questions(
             "id": item_id("q", question),
             "question": question[:300],
             "reason": reason[:300],
-            "evidence": evidence(unique(item["client_turn_ids"]), turns, roles),
+            "evidence": evidence(unique(item["client_turn_ids"]), turns, roles, by_id),
         })
     note = None if kept else TOO_LITTLE_EVIDENCE
     return kept, rejected, note
 
 
-def evidence(turn_ids: list[str], turns: list[dict[str, Any]], roles: dict[str, str]) -> list[dict[str, Any]]:
-    """Quote, speaker and times for the cited turns, from the stored transcript."""
-    by_id = {t["id"]: t for t in turns}
+def evidence(turn_ids: list[str], turns: list[dict[str, Any]], roles: dict[str, str],
+             by_id: dict[str, dict] | None = None) -> list[dict[str, Any]]:
+    """Quote, speaker and times for the cited turns, from the stored transcript.
+
+    Pass `by_id` (turn id -> turn) when calling this for many items of one transcript,
+    so the index is built once instead of once per item.
+    """
+    if by_id is None:
+        by_id = {t["id"]: t for t in turns}
     return [
         {
             "turn_id": i,
@@ -167,6 +173,7 @@ def group_by_topic(kept: list[dict[str, Any]], turns: list[dict[str, Any]], role
     time order, so a change of feeling stays visible instead of being averaged away."""
     seen: set[tuple[str, tuple[str, ...]]] = set()
     topics: dict[str, list[dict]] = {}
+    by_id = {t["id"]: t for t in turns}  # built once for all findings (was once per finding)
     for finding in kept:
         # Overlapping windows can report the same evidence twice, sometimes with a
         # near-synonym ("nervous" / "nervousness"): keep the first reading only.
@@ -174,7 +181,7 @@ def group_by_topic(kept: list[dict[str, Any]], turns: list[dict[str, Any]], role
         if key in seen:
             continue
         seen.add(key)
-        quotes = evidence(finding["client_turn_ids"], turns, roles)
+        quotes = evidence(finding["client_turn_ids"], turns, roles, by_id)
         mention = {
             "id": item_id("f", finding["topic"], finding["feeling"], tuple(sorted(finding["client_turn_ids"]))),
             "feeling": finding["feeling"],

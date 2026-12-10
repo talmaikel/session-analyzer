@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     result_key        TEXT,
     transcript_cache_hit INTEGER,
     analysis_cache_hit INTEGER,
+    trace_context     TEXT,   -- W3C trace context of the job's first span (JSON headers)
+    analysis_queued_at  TEXT,
+    analysis_started_at TEXT,
     client_speaker    TEXT,
     therapist_speaker TEXT
 );
@@ -110,6 +113,9 @@ def init_db(path: str) -> None:
                 ("sessions", "audio_key", "TEXT"),
                 ("sessions", "transcript_cache_hit", "INTEGER"),
                 ("sessions", "analysis_cache_hit", "INTEGER"),
+                ("sessions", "trace_context", "TEXT"),
+                ("sessions", "analysis_queued_at", "TEXT"),
+                ("sessions", "analysis_started_at", "TEXT"),
                 ("turns", "turn_id", "TEXT"),
             ):
                 existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -150,8 +156,8 @@ def create_session(
         )
         conn.execute(
             "INSERT INTO sessions (job_id, youtube_url, excerpt_start, excerpt_duration, input_type,"
-            " media_kind, media_key, transcript_key, client_speaker, therapist_speaker)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " media_kind, media_key, transcript_key, client_speaker, therapist_speaker, trace_context)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 job_id,
                 session["youtube_url"],
@@ -163,6 +169,7 @@ def create_session(
                 session.get("transcript_key"),
                 session.get("client_speaker"),
                 session.get("therapist_speaker"),
+                session.get("trace_context"),
             ),
         )
         if turns:
@@ -191,6 +198,12 @@ def set_job_state(
             "UPDATE jobs SET stage = ?, status = ?, error_reason = ?, updated_at = ? WHERE job_id = ?",
             (stage, status, error_reason, utc_now(), job_id),
         )
+
+
+def set_analysis_queued(conn: sqlite3.Connection, job_id: str, queued_at: str) -> None:
+    with conn:
+        conn.execute("UPDATE sessions SET analysis_queued_at = ?, analysis_started_at = NULL WHERE job_id = ?",
+                     (queued_at, job_id))
 
 
 def set_roles(conn: sqlite3.Connection, job_id: str, client: str, therapist: str) -> None:
@@ -225,6 +238,10 @@ def apply_event(
         for column in ("clip_key", "audio_key", "transcript_key", "result_key"):
             if event.get(column):
                 conn.execute(f"UPDATE sessions SET {column} = ? WHERE job_id = ?", (event[column], job_id))
+        if event.get("stage") == STAGE_ANALYSIS and event["status"] == "running":
+            # When the worker actually started (its "running" report), next to when it was queued.
+            conn.execute("UPDATE sessions SET analysis_started_at = ? WHERE job_id = ?",
+                         (event.get("started_at") or event.get("timestamp") or utc_now(), job_id))
         for flag in ("transcript_cache_hit", "analysis_cache_hit"):
             if isinstance(event.get(flag), bool):
                 conn.execute(f"UPDATE sessions SET {flag} = ? WHERE job_id = ?", (int(event[flag]), job_id))
@@ -251,7 +268,8 @@ def apply_event(
 SESSION_COLUMNS = """
     j.job_id, j.owner, j.title, j.stage, j.status, j.error_reason, j.created_at, j.updated_at,
     s.youtube_url, s.excerpt_start, s.excerpt_duration, s.input_type, s.media_kind,
-    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.transcript_cache_hit, s.analysis_cache_hit, s.client_speaker, s.therapist_speaker
+    s.media_key, s.clip_key, s.audio_key, s.transcript_key, s.result_key, s.transcript_cache_hit, s.analysis_cache_hit,
+    s.trace_context, s.analysis_queued_at, s.analysis_started_at, s.client_speaker, s.therapist_speaker
 """
 
 

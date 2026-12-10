@@ -23,6 +23,8 @@ from common.config import load_settings
 from common.rabbitmq import TRANSCRIPTION_JOBS, Outbox
 from common.storage import get_s3_client
 from common.worker import run_worker
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 log = logging.getLogger("transcription_worker")
 
@@ -88,6 +90,8 @@ def put_json(key: str, data: Any) -> None:
 
 def handle(outbox: Outbox, message: dict[str, Any]) -> None:
     job_id = message["job_id"]
+    span = trace.get_current_span()
+    span.set_attribute("job.stage", STAGE)
     outbox.event(job_id, STAGE, "running")
     try:
         audio_key = message.get("audio_key")
@@ -106,13 +110,16 @@ def handle(outbox: Outbox, message: dict[str, Any]) -> None:
         put_json(transcript_key, {"job_id": job_id, "turns": turns})
     except TranscriptionError as exc:
         log.info("job %s: failed: %s", job_id, exc)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, str(exc)))
         outbox.event(job_id, STAGE, "failed", str(exc))
         return
     except Exception:
         log.exception("job %s: unexpected error", job_id)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, "internal error"))
         outbox.event(job_id, STAGE, "failed", "internal error during transcription; please submit it again")
         return
 
+    span.set_attributes({"transcript.cache_hit": hit, "transcript.turns": len(turns)})
     stats = counters.add(hit)
     speakers = len({t["speaker"] for t in turns})
     # Counts only: transcript text never goes to the logs.

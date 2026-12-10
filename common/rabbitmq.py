@@ -13,8 +13,13 @@ from typing import Any, Callable
 import pika
 from pika.adapters.blocking_connection import BlockingChannel
 
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
 from common.config import Settings
 from common.retry import retry_with_backoff
+from common.tracing import extract_context, inject_headers, tracer
+
+_tracer = tracer(__name__)
 
 log = logging.getLogger(__name__)
 
@@ -52,8 +57,14 @@ def declare_queues(channel: BlockingChannel) -> None:
         channel.queue_declare(queue=queue, durable=True)
 
 
-def publish(channel: BlockingChannel, queue: str, message: dict[str, Any]) -> None:
-    """Publish a persistent JSON message to a queue. Every message must carry job_id."""
+def publish(
+    channel: BlockingChannel, queue: str, message: dict[str, Any], headers: dict[str, str] | None = None
+) -> None:
+    """Publish a persistent JSON message to a queue. Every message must carry job_id.
+
+    The current trace context goes into the message headers (W3C traceparent), so
+    the consumer's span joins the same trace.
+    """
     if not message.get("job_id"):
         raise ValueError("every message must carry a job_id field")
     channel.basic_publish(
@@ -63,6 +74,7 @@ def publish(channel: BlockingChannel, queue: str, message: dict[str, Any]) -> No
         properties=pika.BasicProperties(
             delivery_mode=pika.DeliveryMode.Persistent,  # == 2
             content_type="application/json",
+            headers=headers if headers is not None else inject_headers(),
         ),
     )
 
@@ -111,7 +123,9 @@ class Outbox:
     def publish(self, queue: str, message: dict[str, Any]) -> None:
         if not message.get("job_id"):
             raise ValueError("every message must carry a job_id field")
-        self.channel.connection.add_callback_threadsafe(lambda: publish(self.channel, queue, message))
+        # Capture the trace context here, in the handler's thread, where the job's span is current.
+        headers = inject_headers()
+        self.channel.connection.add_callback_threadsafe(lambda: publish(self.channel, queue, message, headers))
 
     def event(self, job_id: str, stage: str, status: str, error_reason: str | None = None, **outputs: str) -> None:
         self.publish(JOB_EVENTS, make_event(job_id, stage, status, error_reason, **outputs))
@@ -129,7 +143,7 @@ def consume(channel: BlockingChannel, queue: str, handler: Handler) -> None:
     """
     channel.basic_qos(prefetch_count=1)
 
-    def on_message(ch: BlockingChannel, method, _properties, body: bytes) -> None:
+    def on_message(ch: BlockingChannel, method, properties, body: bytes) -> None:
         try:
             message = json.loads(body)
             if not isinstance(message, dict) or not message.get("job_id"):
@@ -140,12 +154,22 @@ def consume(channel: BlockingChannel, queue: str, handler: Handler) -> None:
             return
 
         errors: list[BaseException] = []
+        parent = extract_context(properties.headers)
 
         def work() -> None:
-            try:
-                handler(Outbox(ch), message)
-            except Exception as exc:  # noqa: BLE001 - reported below
-                errors.append(exc)
+            # One span per message, in the trace of the job that sent it.
+            with _tracer.start_as_current_span(
+                f"{queue} process",
+                context=parent,
+                kind=SpanKind.CONSUMER,
+                attributes={"job.id": message["job_id"], "messaging.system": "rabbitmq",
+                            "messaging.destination.name": queue},
+            ) as span:
+                try:
+                    handler(Outbox(ch), message)
+                except Exception as exc:  # noqa: BLE001 - reported below
+                    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+                    errors.append(exc)
 
         worker = threading.Thread(target=work, name=f"{queue}-handler", daemon=True)
         worker.start()

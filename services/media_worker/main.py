@@ -18,6 +18,8 @@ from common.config import load_settings
 from common.rabbitmq import MEDIA_JOBS, TRANSCRIPTION_JOBS, Outbox
 from common.storage import get_s3_client
 from common.worker import run_worker
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 log = logging.getLogger("media_worker")
 
@@ -92,16 +94,21 @@ def prepare(job_id: str, message: dict[str, Any], workdir: Path) -> dict[str, st
 def handle(outbox: Outbox, message: dict[str, Any]) -> None:
     job_id = message["job_id"]
     log.info("job %s: preparing media", job_id)
+    span = trace.get_current_span()
+    span.set_attributes({"job.stage": STAGE, "media.kind": str(message.get("media_kind")),
+                         "media.excerpt_duration_s": float(message.get("excerpt_duration") or 0)})
     outbox.event(job_id, STAGE, "running")
     try:
         with tempfile.TemporaryDirectory(prefix="media-") as tmp:
             keys = prepare(job_id, message, Path(tmp))
     except MediaError as exc:
         log.info("job %s: failed: %s", job_id, exc)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, str(exc)))
         outbox.event(job_id, STAGE, "failed", str(exc))
         return
     except Exception:
         log.exception("job %s: unexpected error", job_id)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, "internal error"))
         outbox.event(job_id, STAGE, "failed", "internal error while preparing the media; please submit it again")
         return
 

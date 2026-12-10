@@ -1,0 +1,16 @@
+         97226 function calls in 0.360 seconds
+
+   Ordered by: cumulative time
+   List reduced from 27 to 8 due to restriction <8>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.360    0.360 /src/profiling/profile_grouping.py:28(run)
+        1    0.020    0.020    0.349    0.349 /src/profiling/findings_before.py:166(group_by_topic)
+     2903    0.320    0.000    0.322    0.000 /src/profiling/findings_before.py:150(evidence)
+        1    0.004    0.004    0.010    0.010 /src/profiling/findings_before.py:70(validate_findings)
+     2903    0.002    0.000    0.005    0.000 /src/profiling/findings_before.py:43(item_id)
+    11806    0.002    0.000    0.003    0.000 {built-in method builtins.sorted}
+     3000    0.002    0.000    0.002    0.000 /src/profiling/findings_before.py:49(citation_problem)
+     3000    0.002    0.000    0.002    0.000 /src/profiling/findings_before.py:65(unique)
+
+

@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import threading
+from datetime import datetime, timezone
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -28,6 +29,8 @@ from common.config import load_settings
 from common.rabbitmq import ANALYSIS_JOBS, Outbox
 from common.storage import get_s3_client
 from common.worker import run_worker
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 log = logging.getLogger("analysis_worker")
 
@@ -132,7 +135,16 @@ def analyse(turns: list[dict], roles: dict[str, str]) -> dict[str, Any]:
 
 def handle(outbox: Outbox, message: dict[str, Any]) -> None:
     job_id = message["job_id"]
-    outbox.event(job_id, STAGE, "running")
+    started_at = datetime.now(timezone.utc)
+    span = trace.get_current_span()
+    span.set_attributes({"job.stage": STAGE, "analysis.started_at": started_at.isoformat()})
+    queued_at = message.get("queued_at")
+    if queued_at:
+        # How long the job waited in analysis_jobs (e.g. while this worker was offline).
+        wait = (started_at - datetime.fromisoformat(queued_at)).total_seconds()
+        span.set_attributes({"analysis.queued_at": queued_at, "analysis.wait_seconds": round(wait, 3)})
+    span.add_event("analysis.started")
+    outbox.event(job_id, STAGE, "running", started_at=started_at.isoformat())
     try:
         roles = message.get("roles") or {}
         if not message.get("transcript_key") or not roles.get("client") or not roles.get("therapist"):
@@ -152,14 +164,18 @@ def handle(outbox: Outbox, message: dict[str, Any]) -> None:
         put_json(result_key, result)
     except AnalysisError as exc:
         log.info("job %s: failed: %s", job_id, exc)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, str(exc)))
         outbox.event(job_id, STAGE, "failed", str(exc))
         return
     except Exception:
         log.exception("job %s: unexpected error", job_id)
+        trace.get_current_span().set_status(Status(StatusCode.ERROR, "internal error"))
         outbox.event(job_id, STAGE, "failed", "internal error during analysis; please try again")
         return
 
     calls = result["model_calls"]
+    span.set_attributes({"analysis.cache_hit": hit, "analysis.model_calls": calls,
+                         "analysis.findings": sum(len(t["mentions"]) for t in result["topics"])})
     stats = counters.add(calls, hit)
     # Counts only: no transcript text or model output in the logs.
     log.info("job %s: %d topics, %d findings, %d questions, %d rejected, %s (%s)", job_id,

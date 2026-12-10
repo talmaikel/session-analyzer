@@ -7,6 +7,7 @@ from common.logging_setup import setup_logging
 from common.rabbitmq import Handler, connect, consume, declare_queues
 from common.storage import ensure_bucket, get_s3_client
 from common.retry import retry_with_backoff
+from common.tracing import setup_tracing
 
 
 def run_worker(name: str, queue: str, handler: Handler) -> None:
@@ -14,6 +15,7 @@ def run_worker(name: str, queue: str, handler: Handler) -> None:
     setup_logging(settings.log_level)
     log = logging.getLogger(name)
     log.info("starting with %r", settings)
+    setup_tracing(name, settings)
 
     ensure_bucket(get_s3_client(settings), settings.s3_bucket)
 

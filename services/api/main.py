@@ -15,6 +15,7 @@ from common.config import Settings, load_settings
 from common.logging_setup import setup_logging
 from common.rabbitmq import connect, declare_queues
 from common.storage import check_bucket, ensure_bucket, get_s3_client
+from common.tracing import setup_tracing
 
 log = logging.getLogger("api")
 
@@ -76,9 +77,15 @@ def create_app(
 
 
 def _production_app() -> FastAPI:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
     settings = load_settings()
     setup_logging(settings.log_level)
-    return create_app(settings)
+    setup_tracing("api", settings)
+    app = create_app(settings)
+    # A server span per HTTP request (not for /health, which is polled often).
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="health", exclude_spans=["receive", "send"])
+    return app
 
 
 # uvicorn runs "api.main:app". Building it has no side effects; connections are made at startup.

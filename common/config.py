@@ -35,6 +35,12 @@ class Settings:
     # Test users of the api: "user_id:api_key,user_id:api_key"
     api_keys: str = field(default_factory=lambda: _env("API_KEYS"))
 
+    # Tracing: OTLP export to New Relic (no export when the key is empty)
+    otel_exporter_otlp_endpoint: str = field(
+        default_factory=lambda: _env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otlp.nr-data.net:4318")
+    )
+    new_relic_license_key: str = field(default_factory=lambda: _env("NEW_RELIC_LICENSE_KEY"))
+
     # External providers (only the worker that needs a key receives it)
     deepgram_api_key: str = field(default_factory=lambda: _env("DEEPGRAM_API_KEY"))
     openrouter_api_key: str = field(default_factory=lambda: _env("OPENROUTER_API_KEY"))

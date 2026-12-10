@@ -125,6 +125,11 @@ class SessionOut(BaseModel):
     analysis_from_cache: bool | None = Field(
         None, description="true when the analysis was reused instead of calling the model again")
     result_ready: bool
+    analysis_queued_at: str | None = None
+    analysis_started_at: str | None = None
+    analysis_wait_seconds: float | None = Field(
+        None, description="seconds between queuing the analysis and the worker starting it")
+    trace_id: str | None = Field(None, description="OpenTelemetry trace id of this job (search it in New Relic)")
     created_at: str
     updated_at: str
 

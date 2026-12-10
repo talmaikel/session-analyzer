@@ -189,3 +189,22 @@ Queues: `media_jobs`, `transcription_jobs`, `analysis_jobs`, `job_events`.
 Messages carry a `job_id` and S3 keys, never file contents. Workers report
 progress on `job_events` (optionally with `clip_key`, `transcript_key` or
 `result_key` pointing to their output in S3); the api applies those events to SQLite.
+
+## Tracing (OpenTelemetry → New Relic)
+
+Every service sends OpenTelemetry spans over OTLP/HTTP. Set these in `.env`:
+- `NEW_RELIC_LICENSE_KEY`: an INGEST - LICENSE key.
+- `OTEL_EXPORTER_OTLP_ENDPOINT`: `https://otlp.nr-data.net:4318` for US accounts, `https://otlp.eu01.nr-data.net:4318` for EU accounts.
+
+Without a key, spans are still created but not exported, and nothing fails.
+
+- Each service has its own `service.name`: `api`, `media_worker`, `transcription_worker` or `analysis_worker`.
+- When the api accepts an item it starts a `job.submit` span, which is the start of that job's trace. The trace context is stored with the job in SQLite.
+- Every RabbitMQ message carries the W3C `traceparent` in its headers. Each worker continues the trace in a `<queue> process` span with `job.id` and `job.stage`.
+- `POST /sessions/{id}/roles` is a separate, later request. Its `job.confirm_roles` span continues the job's stored trace and links to the HTTP request span. The analysis therefore appears in the same trace as the upload, media and transcription.
+- The analysis records when it was queued and when the worker started it: `analysis.queued_at`, `analysis.started_at` and `analysis.wait_seconds`. These are span attributes. `GET /sessions/{id}` shows the same values together with `trace_id`.
+- Spans carry ids, stages, timings and counters only. API keys, transcript text, notes and clip URLs are never in spans.
+
+In New Relic, open **APM & Services → (service) → Distributed tracing**, or go to **Traces**. You can filter by `job.id = <job_id>` or search for the `trace_id` that the API returns.
+
+Profiling with cProfile is described in [profiling/README.md](profiling/README.md).

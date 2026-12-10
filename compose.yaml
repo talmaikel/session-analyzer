@@ -14,6 +14,9 @@ x-common-env: &common-env
   S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
   S3_BUCKET: ${S3_BUCKET:-sessions}
   S3_REGION: ${S3_REGION:-us-east-1}
+  # Tracing (OpenTelemetry -> New Relic); without a key spans are not exported.
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-https://otlp.nr-data.net:4318}
+  NEW_RELIC_LICENSE_KEY: ${NEW_RELIC_LICENSE_KEY:-}
 
 x-depends-on-infra: &depends-on-infra
   rabbitmq:
